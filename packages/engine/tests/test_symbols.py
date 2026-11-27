@@ -310,6 +310,31 @@ def test_tsx_signatures_and_jsdoc(tsx: dict[str, Symbol]) -> None:
     assert tsx["tsx src/components/Items.tsx/useItemCount()."].docstring == "Count the items."
 
 
+@pytest.mark.parametrize(("path", "language"), [("a.ts", "typescript"), ("a.js", "javascript")])
+def test_a_class_field_holding_a_function_is_a_method_with_its_signature(
+    path: str, language: str
+) -> None:
+    source = (
+        "class Form {\n"
+        "  /** Saves the form. */\n"
+        "  save = async (a) => { return a };\n"
+        "  limit = 10;\n"
+        "}\n"
+        "const api = { list: async (x) => { return x } };\n"
+    )
+    found = _extract(path, source, language)
+    prefix = f"{path.rsplit('.', 1)[1]} {path}/"
+    save = found[f"{prefix}Form#save()."]
+    assert (save.kind, save.signature, save.attrs) == (
+        SymbolKind.METHOD,
+        "save = async (a) =>",
+        {"async": True},
+    )
+    assert save.docstring == "Saves the form."
+    assert found[f"{prefix}Form#limit."].kind is SymbolKind.VARIABLE
+    assert found[f"{prefix}api.list()."].signature == "list: async (x) =>"
+
+
 def test_tsx_exports(tsx: dict[str, Symbol]) -> None:
     def attrs(name: str) -> dict[str, object]:
         return tsx[f"tsx src/components/Items.tsx/{name}"].attrs

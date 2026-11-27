@@ -441,6 +441,31 @@ def test_a_functions_nested_functions_edges_are_its_own() -> None:
     assert edge.evidence_line == 9
 
 
+def test_a_class_components_methods_edges_are_its_own() -> None:
+    """A class component's handler (``Panel#submit().``) calls the client: rendering the
+    component reaches it; a plain class's methods stay their own."""
+    panel = _node("jsx p.jsx/Panel#", NodeKind.COMPONENT, path="p.jsx")
+    submit = _node("jsx p.jsx/Panel#submit().", NodeKind.METHOD, path="p.jsx")
+    store = _node("jsx p.jsx/Store#", NodeKind.CLASS, path="p.jsx")
+    load = _node("jsx p.jsx/Store#load().", NodeKind.METHOD, path="p.jsx")
+    graph = _graph(
+        [PAGE, panel, submit, store, load, CALL],
+        [
+            (PAGE.symbol_key, panel.symbol_key, _edge(EdgeType.RENDERS)),
+            (submit.symbol_key, CALL.symbol_key, _edge(EdgeType.ISSUES_REQUEST, 1.0, line=9)),
+            (load.symbol_key, CALL.symbol_key, _edge(EdgeType.ISSUES_REQUEST, 1.0, line=12)),
+        ],
+    )
+    best = trace_feature(graph, PAGE.symbol_key).paths[0]
+    assert [h.node.symbol_key for h in best.hops] == [
+        PAGE.symbol_key, panel.symbol_key, CALL.symbol_key,
+    ]  # fmt: skip
+    [up] = trace_feature(graph, submit.symbol_key, direction="up").paths
+    assert _keys(up)[:2] == [PAGE.symbol_key, panel.symbol_key]
+    [alone] = trace_feature(graph, store.symbol_key).paths
+    assert _keys(alone) == [store.symbol_key]
+
+
 def test_a_handler_reading_its_table_beats_a_detour_for_another_layer() -> None:
     """A handler that reads its table itself is surer than a path on through a helper (the
     service layer) that writes another table, an audit row's: more layers don't make it the

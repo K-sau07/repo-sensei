@@ -212,6 +212,41 @@ def test_this_binds_to_the_enclosing_class_at_the_receiver_heuristic() -> None:
     }
 
 
+@pytest.mark.parametrize("path", ["web/a.jsx", "web/a.tsx"])
+def test_a_class_field_holding_a_function_is_a_method(path: str) -> None:
+    """``save = () => {...}`` is the class's method: ``this.save()`` and a prop given
+    ``this.save`` bind to it; a field holding a value stays a field."""
+    lang = path.rsplit(".", 1)[1]
+    files = {
+        path: (
+            "class Form extends React.Component {\n"
+            "  count = 0;\n"
+            "  save = async () => { this.check(); };\n"
+            "  check = function () {};\n"
+            "  render() { this.save(); return <b onClick={this.save} />; }\n"
+            "}\n"
+        )
+    }
+    project, _ = _facts(files)
+    prefix = f"{lang} {path}/"
+    kinds = {d.symbol_key.removeprefix(prefix): d.kind for d in project.definitions[path]}
+    assert kinds == {
+        "": "module",
+        "Form#": "component",
+        "Form#count.": "variable",
+        "Form#save().": "method",
+        "Form#check().": "method",
+        "Form#render().": "method",
+    }
+    _, edges = _graph(files)
+    key = f"{prefix}Form#"
+    assert _edges(edges, EdgeType.CALLS, EdgeType.REFERENCES) == {
+        (f"{key}save().", f"{key}check().", EdgeType.CALLS, R, None, 3),
+        (f"{key}render().", f"{key}save().", EdgeType.CALLS, R, None, 5),
+        (f"{key}render().", f"{key}save().", EdgeType.REFERENCES, R, None, 5),
+    }
+
+
 @pytest.mark.parametrize(
     ("methods", "expected"),
     [

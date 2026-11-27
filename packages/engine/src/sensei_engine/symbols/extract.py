@@ -166,6 +166,8 @@ _ATTRIBUTE_LISTS = frozenset({"attribute_list"})
 # Rust's attributes and doc comments stand before the item, as its siblings.
 _RUST_PREFIX = frozenset({"attribute_item", "line_comment", "block_comment"})
 _ECMA = frozenset({"javascript", "jsx", "typescript", "tsx"})
+# ECMAScript members whose value is the function a method is (a class field, an object's pair).
+_FUNCTION_HOLDERS = frozenset({"field_definition", "public_field_definition", "pair"})
 _XML_DOC_TAGS = re.compile(r"</?(?:summary|remarks)>")
 _RUBY_MIXINS = frozenset({"include", "prepend"})
 _ASYNC = frozenset({"async", "suspend"})
@@ -847,6 +849,9 @@ class _Extractor:
                     return arguments.named_children[0]
                 return value
             return value if value is not None else node
+        if node.type in _FUNCTION_HOLDERS:  # save = async () => ...; list: async () => ...
+            value = node.child_by_field_name("value")
+            return value if value is not None else node
         return node
 
     @staticmethod
@@ -1102,7 +1107,7 @@ class _Extractor:
             keyword = self._declaration_keyword(node)
             text = self.source.code(node, node.start_byte, end)
             return _collapse(f"{keyword} {text}".strip(), MAX_SIGNATURE)
-        body = self._body(node)
+        body = self._body(self._callable(node) if node.type in _FUNCTION_HOLDERS else node)
         start = self._after_decorators(node)
         end = body.start_byte if body is not None else self._header_end(node)
         text = self.source.code(node, start, end).rstrip().rstrip(":;").rstrip()
