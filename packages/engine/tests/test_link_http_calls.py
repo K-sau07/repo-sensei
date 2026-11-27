@@ -400,3 +400,36 @@ def test_a_helper_that_hands_its_url_on_is_followed_through_a_default_export() -
         ("GET", "/invoices/{}"),
         ("GET", "/accounts"),
     }
+
+
+def test_a_thunk_issues_its_request_with_a_relative_url_constant() -> None:
+    """Redux Toolkit's shape: a module ``const`` holds the request (no function of its own), the
+    URL is a constant with no leading slash, and the anonymous payload creator's parameter is a
+    hole, not a wrapper's (nothing can call it by name)."""
+    graph = _graph(
+        {
+            "web/books.reducer.ts": textwrap.dedent(
+                """
+                import axios from "axios"
+                import { createAsyncThunk } from "@reduxjs/toolkit"
+
+                const apiUrl = "api/books"
+
+                export const getBook = createAsyncThunk("book/fetch", async (id: string) => {
+                  const requestUrl = `${apiUrl}/${id}`
+                  return axios.get(requestUrl)
+                })
+
+                export const createBook = createAsyncThunk("book/create", async (book) =>
+                  axios.post(apiUrl, book),
+                )
+                """
+            )
+        }
+    )
+    assert {(c.method, c.url) for c in graph.calls} == {
+        ("GET", "api/books/{}"),
+        ("POST", "api/books"),
+    }
+    issuers = {e.src.rsplit("/", 1)[-1] for e in graph.edges}
+    assert issuers == {"getBook.", "createBook."}

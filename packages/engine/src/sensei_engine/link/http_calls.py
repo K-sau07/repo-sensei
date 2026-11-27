@@ -254,6 +254,9 @@ def _object(node: Node) -> dict[str, Node]:
     return found
 
 
+_SCOPE_KINDS = frozenset({"function", "method", "component", "hook"})
+
+
 class _Scanner:
     def __init__(
         self, result: ParseResult, definitions: Sequence[Definition], env: Mapping[str, str]
@@ -264,18 +267,27 @@ class _Scanner:
         self._module_objects: dict[str, Node] = {}  # the module's object constants, as written
         module = next((d for d in definitions if d.kind == "module"), None)
         self.module_key = module.symbol_key if module else f"{result.language} {result.path}/"
-        self._scopes = sorted(
-            (d.start_line, d.end_line, d.symbol_key, d.name)
+        functions = [d for d in definitions if d.kind in _SCOPE_KINDS]
+        # A module's const is a scope too (``export const create = createAsyncThunk(...)``,
+        # ``const Api = {...}``), not a function's local one; outer first on the same line, so
+        # the innermost wins.
+        constants = [
+            d
             for d in definitions
-            if d.kind in ("function", "method", "component", "hook")
+            if d.kind == "variable"
+            and not any(f.start_line <= d.start_line <= d.end_line <= f.end_line for f in functions)
+        ]
+        self._scopes = sorted(
+            (d.start_line, -d.end_line, d.kind != "variable", d.symbol_key)
+            for d in (*functions, *constants)
         )
 
     def caller(self, line: int) -> str:
         found = self.module_key
-        for start, end, key, _ in self._scopes:
+        for start, end, _, key in self._scopes:
             if start > line:
                 break
-            if line <= end:
+            if line <= -end:
                 found = key
         return found
 
@@ -366,8 +378,10 @@ class _Scanner:
                 base = config.get("baseURL") or config.get("prefixUrl") or config.get("baseUrl")
                 self.out.instances[_text(name)] = (self.url(base) or "") if base else ""
                 return
+        # Any string: ``const apiUrl = "api/authors"`` is a URL once a client is called with it,
+        # and a call on what may not be a client still needs one that looks like a URL.
         url = self.url(value)
-        if url is not None and _looks_like_url(url):
+        if url is not None:
             self.out.constants[_text(name)] = url
 
     # URLs
@@ -788,8 +802,13 @@ class _Scanner:
             method = value.upper() if value else None
         line = node.start_point.row + 1
         if url is not None and _MARK in url and around is not None:
-            self.wrapper(around, url, method or "GET", client, instance)
-            return
+            if self.function_name(around):
+                self.wrapper(around, url, method or "GET", client, instance)
+                return
+            # An unnamed function's parameter (``createAsyncThunk(t, async (id) => ...)``,
+            # ``queryFn: (id) => ...``): nothing can call it by name, so it's a call here,
+            # the parameter a hole.
+            url = _MARK_RE.sub(HOLE, url)
         if strict and (url is None or not _looks_like_url(url)):
             return  # a .get({...}) on something unknown, without a URL in it: not a call
         if client == "config" and url is not None and not _looks_like_url(url):
