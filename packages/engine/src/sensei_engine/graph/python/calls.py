@@ -28,6 +28,12 @@ level) to what it calls, a definition or an external (``external_symbol py:sqlmo
 isn't a call, a ``REFERENCES`` edge to the deepest definition its chain reaches (or the external
 its first name imports). A class gets an ``INHERITS`` edge to each base. Every edge carries the
 line it is on and is owned by its file.
+
+**Task queues** (3.28): a function queued to run in a worker is called, as surely as its name
+resolves, with ``attrs.via`` the method that queued it: a task method on the function
+(``send_mail.delay(...)``, ``apply_async``, ``.s``/``.si``, ``.send``: :data:`TASK_METHODS`),
+or the function handed to a queue (``queue.enqueue(f, ...)``, ``enqueue_call(func=f)``,
+``enqueue_at(when, f)``: :data:`ENQUEUERS`). What a queue is handed is never guessed by name.
 """
 
 from __future__ import annotations
@@ -54,6 +60,15 @@ SUPER = "super()"
 MAX_CHAIN = 8
 MAX_HOPS = 6  # types followed through aliases, bases and attributes
 MAX_CANDIDATES = 5  # name_ambiguous fan-out; more and nothing is guessed
+# A task queue runs a function later, in a worker: what queues it is a call of it. The methods a
+# task function has (Celery's ``f.delay()``, ``apply_async``, its signatures; Dramatiq's
+# ``send``), and a queue's (RQ's, rq-scheduler's) that take the function: at this position, or
+# as ``func=``.
+TASK_METHODS = frozenset({"delay", "apply_async", "s", "si", "send", "send_with_options"})
+ENQUEUERS: dict[str, int | None] = {
+    "enqueue": 0, "enqueue_call": 0, "enqueue_at": 1, "enqueue_in": 1, "schedule": None,
+    "cron": None,
+}  # fmt: skip
 
 BUILTINS = frozenset(dir(builtins))
 # Methods every builtin type has: a receiver of unknown type calling one is most likely one.
@@ -108,6 +123,7 @@ class Site:
     scope: int
     kind: Literal["call", "reference"]
     chain: Chain
+    via: str = ""  # a call a task queue makes: the method that queued it ("enqueue")
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +325,8 @@ class _Walker:
             stack.append((arguments, scope))
         if function is None:
             return
+        if function.type == "attribute" and arguments is not None:
+            self._enqueued(function, arguments, scope)
         chain = chain_of(function)
         if chain is not None:
             self._site(function, scope, "call", chain)
@@ -323,6 +341,24 @@ class _Walker:
         elif receiver.type not in _LITERALS:
             self._site(function, scope, "call", (UNKNOWN, method))
         stack.append((receiver, scope))
+
+    def _enqueued(self, function: Node, arguments: Node, scope: int) -> None:
+        """``queue.enqueue(f, ...)``, ``enqueue_call(func=f)``: a call of ``f`` (see
+        :data:`ENQUEUERS`), besides its use."""
+        method = _text(function.child_by_field_name("attribute"))
+        if method not in ENQUEUERS:
+            return
+        given = [a for a in arguments.named_children if a.type != "comment"]
+        positional = [a for a in given if a.type != "keyword_argument"]
+        at = ENQUEUERS[method]
+        queued = positional[at] if at is not None and len(positional) > at else None
+        for arg in given:
+            name = arg.child_by_field_name("name") if arg.type == "keyword_argument" else None
+            if name is not None and _text(name) in ("func", "f"):
+                queued = arg.child_by_field_name("value")
+        chain = chain_of(queued)
+        if queued is not None and chain is not None:
+            self.sites.append(Site(queued.start_point.row + 1, scope, "call", chain, method))
 
     def _keyword_argument(self, node: Node, scope: int, stack: Stack) -> None:
         value = node.child_by_field_name("value")
@@ -986,10 +1022,23 @@ class CallResolver:
         final = meanings[-1] if meanings else None
         if final is not None and final.kind in ("definition", "external") and final.key:
             self.stats.resolved += 1
-            add(source, final.key, EdgeType.CALLS, site.line, _provenance(final))
+            add(source, final.key, EdgeType.CALLS, site.line, _provenance(final), via=site.via)
             return
+        if site.via:
+            self.stats.unresolved += 1
+            return  # what a queue was given: never guessed by name
         receiver = meanings[-2] if len(meanings) >= 2 else None
         name = site.chain[-1]
+        if (
+            name in TASK_METHODS
+            and receiver is not None
+            and receiver.kind == "definition"
+            and receiver.key
+            and self._kinds.get(receiver.key, ("", None))[0] in ("function", "method")
+        ):  # f.delay(...): the task, run by a worker
+            self.stats.resolved += 1
+            add(source, receiver.key, EdgeType.CALLS, site.line, _provenance(receiver), via=name)
+            return
         if (
             receiver is not None
             and receiver.kind == "unknown"
@@ -1028,7 +1077,15 @@ class _Edges:
         self.found: dict[tuple[str, str, EdgeType, int], GraphEdge] = {}
 
     def __call__(
-        self, source: str, target: str, kind: EdgeType, line: int, how: Provenance, *, k: int = 1
+        self,
+        source: str,
+        target: str,
+        kind: EdgeType,
+        line: int,
+        how: Provenance,
+        *,
+        k: int = 1,
+        via: str = "",
     ) -> None:
         if not target:
             return
@@ -1040,6 +1097,7 @@ class _Edges:
             confidence=confidence_of(how, k),
             evidence_path=self.path,
             evidence_line=line,
+            attrs={"via": via} if via else {},
             owner=self.path,
         )
         held = self.found.get((source, target, kind, line))

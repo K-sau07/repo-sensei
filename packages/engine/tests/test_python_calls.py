@@ -227,6 +227,48 @@ def test_a_class_body_is_not_seen_from_its_methods() -> None:
     assert ("calls", "py m.py/helper().") in {(e.type.value, e.dst) for e in edges}
 
 
+def test_a_queued_task_is_called() -> None:
+    files = {
+        "pyproject.toml": '[project]\nname = "library"\n',
+        "library/__init__.py": "",
+        "library/jobs.py": (
+            "def index_book(book_id):\n    pass\n\n\n"
+            "def notify_author(author_id):\n    pass\n\n\n"
+            "def reprice():\n    pass\n"
+        ),
+        "library/views.py": (
+            "from library import jobs\n"
+            "from library.jobs import index_book as index_job, notify_author\n"
+            "\n"
+            "\n"
+            "def add_book(queue, scheduler, book_id, author_id, later):\n"
+            "    index_job.delay(book_id)\n"
+            "    jobs.notify_author.apply_async((author_id,))\n"
+            "    queue.enqueue(notify_author, author_id, job_timeout=30)\n"
+            "    queue.enqueue_call(func=jobs.reprice, args=())\n"
+            "    scheduler.enqueue_in(later, index_job, book_id)\n"
+            "    queue.enqueue(later)\n"  # a parameter: nothing to call
+            "    queue.enqueue(unknown_job)\n"  # bound by nothing: never guessed
+            "    book_id.delay()\n"
+        ),
+    }
+    edges, _ = _resolve(files)
+    calls = {
+        (e.evidence_line, e.dst.removeprefix("py library/jobs.py/"), e.attrs.get("via"))
+        for e in edges
+        if e.type is EdgeType.CALLS and e.evidence_path == "library/views.py"
+    }
+    assert calls == {
+        (6, "index_book().", "delay"),
+        (7, "notify_author().", "apply_async"),
+        (8, "notify_author().", "enqueue"),
+        (9, "reprice().", "enqueue_call"),
+        (10, "index_book().", "enqueue_in"),
+    }
+    queued = [e for e in edges if e.type is EdgeType.CALLS and e.attrs.get("via")]
+    assert {(e.provenance, e.confidence) for e in queued} == {(Provenance.IMPORT_RESOLVED, 0.9)}
+
+
 # ---------------------------------------------------------------------- fastapi-template
 
 
