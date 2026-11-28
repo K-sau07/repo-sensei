@@ -267,6 +267,140 @@ def test_a_method_of_an_unknown_receiver_is_guessed_by_name(
     assert len(found) == (methods if methods <= 5 else 0)  # each candidate, map never
 
 
+@pytest.mark.parametrize(
+    "mix", ["extend(Store, api);", "_.extend(Store, api);", "Object.assign(Store, api);"]
+)
+def test_a_mixin_gives_a_class_its_source_s_members(mix: str) -> None:
+    """``Store.save()`` after ``extend(Store, api)`` is ``api.save``; ``Store.favorite(this)`` in
+    the instance method ``favorite`` is the mixin's, not the method itself."""
+    _, edges = _graph(
+        {
+            "web/store.js": (
+                'import _, { extend } from "lodash";\n'
+                "export class Store {\n"
+                "  static make() {}\n"
+                "  favorite() { return Store.favorite(this); }\n"
+                "}\n"
+                "const api = { save: (d) => d, favorite: (d) => d };\n"
+                f"{mix}\n"
+            ),
+            "web/page.js": (
+                'import { Store } from "./store";\n'
+                "function go() { Store.save(); Store.make(); Store.missing(); }\n"
+            ),
+        }
+    )
+    store = "js web/store.js/"
+    calls = {(e.src, e.dst) for e in edges if e.type is EdgeType.CALLS}
+    assert {c for c in calls if not c[1].startswith("external_symbol")} == {
+        (f"{store}Store#favorite().", f"{store}api.favorite()."),
+        ("js web/page.js/go().", f"{store}api.save()."),
+        ("js web/page.js/go().", f"{store}Store#make()."),
+    }
+
+
+def test_an_object_s_member_that_is_another_name_is_that_name() -> None:
+    """``{ disable }``, ``{ save: saveItem }``, ``Store.load = loadStore``, an anonymous
+    ``export default { ... }``: their members are what they name."""
+    _, edges = _graph(
+        {
+            "web/users.js": (
+                'import { remove } from "./rest";\n'
+                "function disable() {}\n"
+                "function saveItem() {}\n"
+                "export function Store() {}\n"
+                "function loadStore() {}\n"
+                "Store.load = loadStore;\n"
+                "const Users = { disable, save: saveItem, remove, count: 3 };\n"
+                "export default Users;\n"
+            ),
+            "web/rest.js": "export function remove() {}\n",
+            "web/settings.js": "export default { get: () => 1, put(x) { return x } };\n",
+            "web/page.js": (
+                'import Users, { Store } from "./users";\n'
+                'import Settings from "./settings";\n'
+                "function go() {\n"
+                "  Users.disable(); Users.save(); Users.remove(); Users.count();\n"
+                "  Store.load(); Settings.get(); Settings.put();\n"
+                "}\n"
+            ),
+        }
+    )
+    assert {e.dst for e in edges if e.type is EdgeType.CALLS} == {
+        "js web/users.js/disable().",
+        "js web/users.js/saveItem().",
+        "js web/rest.js/remove().",
+        "js web/users.js/loadStore().",
+        "js web/settings.js/default.get().",
+        "js web/settings.js/default.put().",
+    }  # count is a number
+
+
+def test_methods_assigned_to_a_function_and_its_prototype() -> None:
+    """``Board.prototype.pin = function`` is an instance method (``Board#pin().``), not what
+    ``Board.pin()`` calls; ``Board.load = () => ...`` is Board's own."""
+    _, edges = _graph(
+        {
+            "web/board.js": (
+                "export function Board(data) { this.data = data; }\n"
+                "Board.load = (id) => id;\n"
+                "Board.prototype.pin = function pin() { return Board.load(this.id); };\n"
+                "exports.helper = function () {};\n"
+            ),
+            "web/page.js": (
+                'import { Board } from "./board";\n'
+                "function go(b) { Board.load(); Board.pin(); b.pin(); }\n"
+            ),
+        }
+    )
+    board = "js web/board.js/"
+    assert {(e.src, e.dst, e.provenance) for e in edges if e.type is EdgeType.CALLS} == {
+        (f"{board}Board#pin().", f"{board}Board#load().", I),
+        ("js web/page.js/go().", f"{board}Board#load().", I),
+        ("js web/page.js/go().", f"{board}Board#pin().", Provenance.NAME_UNIQUE),  # b.pin()
+    }
+
+
+def test_a_member_handed_on_is_called_less_surely() -> None:
+    """Picked (``cond ? api.save : api.create``), passed (``then(api.load)``), a prop's value
+    (``onClick={api.remove}``), bound (``item.archive.bind(item)``, a receiver of unknown type
+    guessed by name only then): a call at 0.8 of the confidence. A value that isn't a function
+    (``api.limit``) or a member read off an unknown receiver (``item.archive``) is none."""
+    _, edges = _graph(
+        {
+            "web/api.js": (
+                "export const api = {\n"
+                "  save: () => 1, create: () => 2, load: () => 3, remove: () => 4, limit: 5,\n"
+                "};\n"
+                "class Item { archive() {} }\n"
+            ),
+            "web/page.jsx": (
+                'import { api } from "./api";\n'
+                "export function Page({ cond, item }) {\n"
+                "  const run = cond ? api.save : api.create;\n"
+                "  fetchAll().then(api.load);\n"
+                "  const n = api.limit; const f = item.archive;\n"
+                "  const bound = item.archive.bind(item);\n"
+                "  return <b onClick={api.remove} />;\n"
+                "}\n"
+            ),
+        }
+    )
+    page, api = "jsx web/page.jsx/Page().", "js web/api.js/"
+    found = {
+        (e.src, e.dst, e.provenance, round(e.confidence or 0, 3), e.evidence_line)
+        for e in edges
+        if e.type is EdgeType.CALLS and e.src == page
+    }
+    assert found == {
+        (page, f"{api}api.save().", I, 0.72, 3),
+        (page, f"{api}api.create().", I, 0.72, 3),
+        (page, f"{api}api.load().", I, 0.72, 4),
+        (page, f"{api}Item#archive().", Provenance.NAME_UNIQUE, 0.32, 6),
+        (page, f"{api}api.remove().", I, 0.72, 7),
+    }
+
+
 def test_a_known_value_s_members_are_not_guessed() -> None:
     _, edges = _graph(
         {

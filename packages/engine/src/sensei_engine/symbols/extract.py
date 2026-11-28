@@ -166,8 +166,16 @@ _ATTRIBUTE_LISTS = frozenset({"attribute_list"})
 # Rust's attributes and doc comments stand before the item, as its siblings.
 _RUST_PREFIX = frozenset({"attribute_item", "line_comment", "block_comment"})
 _ECMA = frozenset({"javascript", "jsx", "typescript", "tsx"})
-# ECMAScript members whose value is the function a method is (a class field, an object's pair).
-_FUNCTION_HOLDERS = frozenset({"field_definition", "public_field_definition", "pair"})
+# ECMAScript definitions whose value is the function a method is (a class field, an object's
+# pair, X.prototype.m = function), by the field holding it.
+_FUNCTION_HOLDERS = {
+    "field_definition": "value",
+    "public_field_definition": "value",
+    "pair": "value",
+    "assignment_expression": "right",
+}
+_TOP_LEVEL_WRAPPERS = frozenset({"lexical_declaration", "variable_declaration", "export_statement"})
+_CLASS_MEMBERS = frozenset({"method_definition", "field_definition", "public_field_definition"})
 _XML_DOC_TAGS = re.compile(r"</?(?:summary|remarks)>")
 _RUBY_MIXINS = frozenset({"include", "prepend"})
 _ASYNC = frozenset({"async", "suspend"})
@@ -225,6 +233,8 @@ class _Def:
     # and whether this is only its declaration (a prototype, a method declared in its class).
     parameters: str | None = None
     declaration: bool = False
+    # What it is keyed under though defined outside it (an object's X.m = function).
+    holder: _Def | None = None
     container: _Def | None = None
     key: str = ""
     qualified: str = ""
@@ -379,9 +389,11 @@ class _Extractor:
         self.root = root
         matches = self.result.captures.get(QueryKind.DEFS, ())
         defs = [d for m in matches if (d := self._definition(m)) is not None]
+        if self.ecma:
+            defs = self._owned_by_own_names(defs)
         by_node = {d.node.id: d for d in defs}
         for d in defs:
-            d.container = self._container(d, by_node)
+            d.container = d.holder or self._container(d, by_node)
         if self.c_family:
             defs = self._c_defined(defs)
         exports = self._exports(matches)
@@ -428,6 +440,32 @@ class _Extractor:
             kind, subkind = SymbolKind.COMPONENT, "class_component"
         span, first = self._span(node)
         return _Def(match, node, span, first, name, kind, suffix, subkind, owner)
+
+    @staticmethod
+    def _owned_by_own_names(defs: list[_Def]) -> list[_Def]:
+        """``X.m = function`` defines a method only when ``X`` is one of the file's own
+        top-level names (not ``exports.f``, ``window.f``): keyed under X's type (``X#m().``),
+        or, X an object defined above it, as one of its methods (``X.m().``)."""
+        top: dict[str, _Def] = {}
+        for d in defs:
+            parent = d.span.parent
+            while parent is not None and parent.type in _TOP_LEVEL_WRAPPERS:
+                parent = parent.parent
+            if not d.owner and parent is not None and parent.type == "program":
+                top.setdefault(d.name, d)
+        kept: list[_Def] = []
+        for d in defs:
+            owner = top.get(d.owner[0]) if d.owner else None
+            if d.owner and owner is None:
+                continue
+            if (
+                owner is not None
+                and owner.kind is SymbolKind.VARIABLE
+                and owner.node.start_byte < d.node.start_byte
+            ):
+                d.owner, d.holder = (), owner
+            kept.append(d)
+        return kept
 
     def _c_definition(
         self, match: Match, kind: SymbolKind, suffix: Descriptor, subkind: str | None
@@ -660,6 +698,8 @@ class _Extractor:
             declarators = [c for c in parent.named_children if c.type == "variable_declarator"]
             if len(declarators) == 1:
                 span = parent  # const f = ...: the const too
+        elif node.type == "assignment_expression" and parent is not None:
+            span = parent  # X.prototype.m = function () {...};: the statement
         if span.parent is not None and span.parent.type in _WRAPPERS:
             span = span.parent
         first = span
@@ -812,6 +852,8 @@ class _Extractor:
             attrs["decorators"] = decorators
         if self._is_async(self._callable(d.node)):
             attrs["async"] = True
+        if self.ecma and self._is_static(d.node):
+            attrs["static"] = True
         bases = self._bases(d.node)
         if bases:
             attrs["bases"] = bases[:MAX_BASES]
@@ -850,9 +892,21 @@ class _Extractor:
                 return value
             return value if value is not None else node
         if node.type in _FUNCTION_HOLDERS:  # save = async () => ...; list: async () => ...
-            value = node.child_by_field_name("value")
+            value = node.child_by_field_name(_FUNCTION_HOLDERS[node.type])
             return value if value is not None else node
         return node
+
+    @staticmethod
+    def _is_static(node: Node) -> bool:
+        """An ECMAScript class's own member (``static m() {}``), or a function assigned to a
+        name's member (``X.m = () => ...``; not ``X.prototype.m``, its instances')."""
+        if node.type in _CLASS_MEMBERS:
+            return any(c.type == "static" for c in node.children)
+        if node.type == "assignment_expression":
+            left = node.child_by_field_name("left")
+            target = left.child_by_field_name("object") if left is not None else None
+            return target is not None and target.type == "identifier"
+        return False
 
     @staticmethod
     def _is_async(node: Node) -> bool:
