@@ -433,3 +433,94 @@ def test_a_thunk_issues_its_request_with_a_relative_url_constant() -> None:
     }
     issuers = {e.src.rsplit("/", 1)[-1] for e in graph.edges}
     assert issuers == {"getBook.", "createBook."}
+
+
+HOOK_CLIENT = {
+    "web/src/lib/url.ts": """
+        export function withQuery(path: string, params: object = {}): string {
+          const qs = new URLSearchParams(params as any).toString()
+          return qs ? `${path}?${qs}` : path
+        }
+    """,
+    "web/src/lib/fetch.ts": """
+        import { withQuery } from "./url"
+        export async function request(method: string, url: string, body?: string) {
+          return fetch(url, { method, body })
+        }
+        export async function httpGet(path: string, params: object = {}) {
+          return request("GET", withQuery(path, params))
+        }
+        export async function httpPost(path: string, params: object = {}) {
+          return request("POST", path, JSON.stringify(params))
+        }
+    """,
+    "web/src/hooks/useApi.ts": """
+        import { useCallback } from "react"
+        import { httpGet, httpPost } from "../lib/fetch"
+        export function useApi() {
+          const apiUrl = (url: string) => `/api${url}`
+          return {
+            get: useCallback(async (url: string, params: object = {}) => {
+              return httpGet(apiUrl(url), params)
+            }, []),
+            post: useCallback(async (url: string, params: object = {}) => {
+              return httpPost(apiUrl(url), params)
+            }, []),
+          }
+        }
+    """,
+    "web/src/hooks/useBook.ts": """
+        import { useApi } from "./useApi"
+        export function useBook(bookId: string) {
+          const { get, useQuery } = useApi()
+          return useQuery({ queryKey: ["book"], queryFn: () => get(`/books/${bookId}`) })
+        }
+        export function useUpdate(path: string) {
+          const { post, useMutation } = useApi()
+          return useMutation({ mutationFn: (data) => post(path, data) })
+        }
+        export function useShelf(shelfId: string) {
+          const { get: load } = useApi()
+          return load(`/shelves/${shelfId}/books`)
+        }
+    """,
+    "web/src/components/BookForm.tsx": """
+        import { useUpdate } from "../hooks/useBook"
+        export function BookForm() {
+          const { mutateAsync } = useUpdate("/books")
+          return null
+        }
+    """,
+    "web/src/api/users.ts": """
+        import axios from "axios"
+        export function getUser(id: string) {
+          return axios.get(`/api/users/${id}`)
+        }
+        export function getAny(path: string) {
+          return axios.get(path)
+        }
+    """,
+}
+
+
+def test_a_hook_handing_out_request_functions_is_followed_to_where_they_are_called() -> None:
+    """``useApi`` returns ``{get, post}`` (``useCallback``s prefixing ``/api``) over ``request``,
+    whose method is a parameter: each request is made where a URL is handed in (``get(`/books/
+    ${id}`)``, ``useUpdate("/books")`` handing its parameter to ``post``, a renamed binding),
+    issued by ``useApi``, the innermost code shaping it. A function nothing calls that puts its
+    parameter after a path segment is a request of its own; one handing a bare path on is none."""
+    graph = _graph({p: textwrap.dedent(t).lstrip() for p, t in HOOK_CLIENT.items()})
+    found = {(c.method, c.url, c.evidence_path) for c in graph.calls}
+    assert found == {
+        ("GET", "/api/books/{}", "web/src/hooks/useBook.ts"),
+        ("POST", "/api/books", "web/src/components/BookForm.tsx"),
+        ("GET", "/api/shelves/{}/books", "web/src/hooks/useBook.ts"),
+        ("GET", "/api/users/{}", "web/src/api/users.ts"),
+    }
+    issuers = {e.dst.split(" ")[2]: e.src.rsplit("/", 1)[-1] for e in graph.edges}
+    assert issuers == {
+        "/api/books/{}": "useApi().",
+        "/api/books": "useApi().",
+        "/api/shelves/{}/books": "useApi().",
+        "/api/users/{}": "getUser().",
+    }

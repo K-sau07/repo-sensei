@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from posixpath import dirname
 
 from tree_sitter import Node
@@ -121,6 +121,55 @@ _PARAM_TOKEN = "\x00p{}\x00"  # noqa: S105 - a wrapper's parameter inside a URL 
 _MARK = "\x00p"
 _MARK_RE = re.compile(r"\x00p(\d+)\x00")
 _PLACEHOLDER_RE = re.compile(r"\{(?:import|helper):[^}]*\}")
+_HELPER_RE = re.compile(r"\{helper:(\d+)\}")
+
+
+def _mark_text(expr: Expr | None) -> str:
+    """The text a helper call's argument holds as written: where a parameter's mark is."""
+    match expr:
+        case Text(value):
+            return value
+        case Concat(parts):
+            return "".join(_mark_text(p) for p in parts)
+        case Either(first, second):
+            return _mark_text(first) + _mark_text(second)
+        case ObjectLiteral(items):
+            return "".join(_mark_text(v) for _, v in items)
+        case _:
+            return ""
+
+
+def _through_helpers(url: str, f: FileCalls) -> str:
+    """``url`` with each ``{helper:N}`` handed a parameter as that parameter's mark."""
+
+    def one(found: re.Match[str]) -> str:
+        for arg in f.helper_calls[int(found[1])].args:
+            mark = _MARK_RE.search(_mark_text(arg))
+            if mark is not None:
+                return mark[0]
+        return found[0]
+
+    return _HELPER_RE.sub(one, url)
+
+
+def _shapes(url: str) -> bool:
+    """Whether a URL adds a path of its own to what it is handed (``/api{param}``, not
+    ``{param}`` or ``{param}?{}``)."""
+    path = re.split(r"[?#]", url, maxsplit=1)[0]
+    return bool(re.search(r"[A-Za-z0-9]", re.sub(r"\x00p\d+\x00|\{[^}]*\}", "", path)))
+
+
+def _issuer(chain: Sequence[tuple[str, bool]], caller: str) -> str:
+    """Who issues a request made through wrappers: the innermost of them that adds to its
+    URL's path, where its address is made (``useApi``, not the ``request`` helper under it, nor
+    the hook passing a path down to it); the call site's definition when none does."""
+    shaping = [key for key, shapes in chain if shapes]
+    return shaping[-1] if shaping else caller
+
+
+def _unmarked(url: str) -> str:
+    """A URL with any parameter's mark left in it a hole."""
+    return _MARK_RE.sub(HOLE, url)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +212,15 @@ class Wrapper:
     method: str
     client: str
     instance: str | None = None
+    method_param: int | None = None  # which parameter is the method's (``request(m, url)``)
+    path: str = ""  # where its call is
+    line: int = 0
+    # Its call as an ordinary one, kept if its parameter turns out not to reach the URL (one
+    # handed to a helper only).
+    site: CallSite | None = None
+    # The wrappers a call through it goes through, outermost first, each with whether it adds
+    # to the URL's path (``useApi.get`` adds ``/api``; ``request(m, url)`` adds nothing).
+    chain: tuple[tuple[str, bool], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +232,8 @@ class PendingWrapper:
     key: str
     inner: str  # the wrapper it calls, as written
     args: tuple[str | None, ...]  # that call's URL-ish arguments, parameters marked
+    line: int = 0  # that call's
+    site: CallSite | None = None  # that call, kept if the parameter doesn't reach the URL
 
 
 @dataclass(slots=True)
@@ -265,6 +325,9 @@ class _Scanner:
         self.env = env
         self.out = FileCalls(result.path)
         self._module_objects: dict[str, Node] = {}  # the module's object constants, as written
+        # Names a destructuring binds to a call's result's properties (``const { get } =
+        # useApi()``: ``get`` is ``useApi.get``), each with the range of the function it's in.
+        self._bindings: list[tuple[int, int, str, str]] = []
         module = next((d for d in definitions if d.kind == "module"), None)
         self.module_key = module.symbol_key if module else f"{result.language} {result.path}/"
         functions = [d for d in definitions if d.kind in _SCOPE_KINDS]
@@ -301,9 +364,59 @@ class _Scanner:
         if self.out.server:
             return self.out
         for node in walk(root):
-            if node.type == "call_expression":
+            if node.type == "variable_declarator":
+                self.binding(node)
+                self.local_helper(node)
+            elif node.type == "call_expression":
                 self.call(node)
         return self.out
+
+    def local_helper(self, node: Node) -> None:
+        """A function's own ``const getUrl = (url) => `/api${url}``` as a URL helper (the
+        module's are read with the module; a name the module has keeps its meaning)."""
+        name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+        if name is None or value is None or name.type != "identifier":
+            return
+        value = _unwrap(value)
+        inside = any(a.type in _FUNCTIONS for a in ancestors(node))
+        if inside and value.type in _FUNCTIONS and _text(name) not in self.out.helpers:
+            self.helper(value, _text(name))
+
+    def binding(self, node: Node) -> None:
+        """``const { get, post: send } = useApi()``: ``get`` is ``useApi.get``, ``send``
+        ``useApi.post`` (a call's own properties, by syntax, not by their names)."""
+        pattern, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+        if pattern is None or value is None or pattern.type != "object_pattern":
+            return
+        value = _unwrap(value)
+        if value.type == "await_expression" and value.named_children:
+            value = _unwrap(value.named_children[0])
+        callee = _callee(value) if value.type == "call_expression" else None
+        if callee is None or callee.type != "identifier":
+            return
+        owner = _text(callee)
+        scope = next((a for a in ancestors(node) if a.type in _FUNCTIONS), None)
+        start, end = (scope.start_byte, scope.end_byte) if scope is not None else (0, 1 << 62)
+        for part in pattern.named_children:
+            if part.type == "shorthand_property_identifier_pattern":
+                local = prop = _text(part)
+            elif part.type == "pair_pattern":
+                key, target = part.child_by_field_name("key"), part.child_by_field_name("value")
+                if key is None or target is None or target.type != "identifier":
+                    continue
+                prop, local = _text(key), _text(target)
+            else:
+                continue
+            self._bindings.append((start, end, local, f"{owner}.{prop}"))
+
+    def bound(self, node: Node, name: str) -> str:
+        """What ``name`` means where ``node`` is: a destructured property (:meth:`binding`) of
+        the innermost function binding it, else itself."""
+        at = node.start_byte
+        found = [
+            (s, target) for s, e, local, target in self._bindings if local == name and s <= at <= e
+        ]
+        return max(found)[1] if found else name
 
     # module level
 
@@ -402,6 +515,7 @@ class _Scanner:
             "template_string": self.template,
             "binary_expression": self.binary,
             "identifier": self.identifier,
+            "shorthand_property_identifier": self.identifier,
             "ternary_expression": self.ternary,
         }
         reader = readers.get(node.type)
@@ -633,7 +747,10 @@ class _Scanner:
         if name == "undefined":
             return Undefined()
         if name in params:
-            return None if context.caller else Param(list(params).index(name))
+            index = list(params).index(name)
+            # The calling function's parameter, handed to a helper: marked, so the function is
+            # seen to pass it on (a wrapper); it is a hole wherever it isn't filled.
+            return Text(_PARAM_TOKEN.replace("{}", str(index))) if context.caller else Param(index)
         local = self.local(node, name)
         if local is not None:
             value = self.expr(local, params, depth + 1, context)
@@ -677,32 +794,22 @@ class _Scanner:
         return positional, {}
 
     def function_params(self, node: Node) -> tuple[list[str], Node | None]:
-        """The parameter names of the function around ``node``, and that function."""
+        """The parameter names of the function around ``node``, and that function: the nearest
+        one with a name, through unnamed ones (``useX(path) { useMutation({mutationFn: (d) =>
+        post(path, d)}) }`` passes ``path`` on), whose own parameters then shadow its; the
+        innermost when none has a name."""
+        first: tuple[list[str], Node] | None = None
+        shadowed: set[str] = set()
         for parent in ancestors(node):
-            if parent.type in (
-                "function_declaration",
-                "function_expression",
-                "arrow_function",
-                "method_definition",
-                "function",
-                "generator_function_declaration",
-            ):
-                params = parent.child_by_field_name("parameters")
-                names: list[str] = []
-                if params is not None:
-                    for p in params.named_children:
-                        ident = (
-                            p
-                            if p.type == "identifier"
-                            else next((c for c in p.named_children if c.type == "identifier"), None)
-                        )
-                        names.append(_text(ident) if ident is not None else "")
-                else:
-                    single = parent.child_by_field_name("parameter")
-                    if single is not None:
-                        names.append(_text(single))
-                return names, parent
-        return [], None
+            if parent.type not in _FUNCTIONS:
+                continue
+            names = _param_names(parent)
+            if first is None:
+                first = (names, parent)
+            if self.function_name(parent):
+                return [n if n not in shadowed else "" for n in names], parent
+            shadowed.update(names)
+        return first if first is not None else ([], None)
 
     def call(self, node: Node) -> None:
         function = _callee(node)
@@ -797,34 +904,45 @@ class _Scanner:
             return
         url = self.url(url_node, params)
         method_node = config.get("method")
+        method_param: int | None = None
         if method_node is not None:
-            value = self.url(method_node)
-            method = value.upper() if value else None
+            value = self.url(method_node, params)
+            marked = _MARK_RE.fullmatch(value or "")
+            if marked:
+                method_param = int(marked[1])
+            else:
+                method = value.upper() if value else None
         line = node.start_point.row + 1
-        if url is not None and _MARK in url and around is not None:
+        site = CallSite(
+            line=line,
+            caller=self.caller(line),
+            method=method or "GET",
+            url=url,
+            url_raw=_text(url_node)[:MAX_URL],
+            client=client,
+            instance=instance,
+            operation=self.operation(around),
+        )
+        if url is not None and self.marked(url) and around is not None:
             if self.function_name(around):
-                self.wrapper(around, url, method or "GET", client, instance)
+                # Its own call too while it isn't known that the parameter reaches the URL (a
+                # helper may put it in the query string, or drop it).
+                later = None if _MARK in url else site
+                self.wrapper(
+                    node, around, url, method or "GET", client, instance,
+                    method_param=method_param, site=later,
+                )  # fmt: skip
                 return
             # An unnamed function's parameter (``createAsyncThunk(t, async (id) => ...)``,
             # ``queryFn: (id) => ...``): nothing can call it by name, so it's a call here,
             # the parameter a hole.
-            url = _MARK_RE.sub(HOLE, url)
+            site = replace(site, url=_MARK_RE.sub(HOLE, url))
+            url = site.url
         if strict and (url is None or not _looks_like_url(url)):
             return  # a .get({...}) on something unknown, without a URL in it: not a call
         if client == "config" and url is not None and not _looks_like_url(url):
             return
-        self.out.calls.append(
-            CallSite(
-                line=line,
-                caller=self.caller(line),
-                method=method or "GET",
-                url=url,
-                url_raw=_text(url_node)[:MAX_URL],
-                client=client,
-                instance=instance,
-                operation=self.operation(around),
-            )
-        )
+        self.out.calls.append(site)
 
     def config_object(self, node: Node) -> dict[str, Node]:
         """A call's options: an object literal, or a ``const`` holding one (of the function
@@ -849,63 +967,152 @@ class _Scanner:
         found = _OPERATION_RE.search(_text(annotation)) if annotation is not None else None
         return found[1] if found else None
 
-    @staticmethod
-    def function_name(around: Node) -> str:
-        """A function's name: its own, or the variable it's assigned to."""
+    def function_name(self, around: Node) -> str:
+        """A function's name: its own, the variable it's assigned to, or, a property of an
+        object a function returns or a module's const holds, ``owner.property``
+        (``useApi() { return { get: (url) => ... } }`` is ``useApi.get``). A function handed
+        first to a call that gives a function back (``useCallback(fn, deps)``) is named as the
+        call would be."""
         name_node = around.child_by_field_name("name")
         if name_node is not None:
             return _text(name_node)
-        parent = around.parent
-        if parent is not None and parent.type == "variable_declarator":
+        node, parent = around, around.parent
+        while (
+            parent is not None
+            and parent.type == "arguments"
+            and parent.named_children
+            and parent.named_children[0] == node
+            and parent.parent is not None
+            and parent.parent.type == "call_expression"
+        ):
+            node, parent = parent.parent, parent.parent.parent
+        if parent is None:
+            return ""
+        if parent.type == "variable_declarator":
             return _text(parent.child_by_field_name("name"))
+        if parent.type == "pair" and parent.parent is not None:
+            key = parent.child_by_field_name("key")
+            owner = self.object_owner(parent.parent)
+            if key is not None and owner:
+                prop = _string(key) if key.type == "string" else _text(key)
+                return f"{owner}.{prop}" if prop else ""
         return ""
 
-    def wrapper(
-        self, around: Node, url: str, method: str, client: str, instance: str | None
+    def object_owner(self, obj: Node) -> str:
+        """What an object literal belongs to, for its functions' names: the module's const it
+        is (``const Api = {...}``) or the named function returning it."""
+        parent = obj.parent
+        while parent is not None and parent.type == "parenthesized_expression":
+            parent = parent.parent
+        if parent is None:
+            return ""
+        if parent.type == "variable_declarator":
+            declaration = parent.parent
+            top = declaration.parent if declaration is not None else None
+            if top is not None and top.type == "export_statement":
+                top = top.parent
+            if top is None or top.type != "program":
+                return ""
+            return _text(parent.child_by_field_name("name"))
+        if parent.type == "return_statement" or parent.type in _FUNCTIONS:
+            function = next((a for a in ancestors(obj) if a.type in _FUNCTIONS), None)
+            return self.function_name(function) if function is not None else ""
+        return ""
+
+    def wrapper(  # noqa: PLR0917 - the call's parts, as found
+        self,
+        at: Node,
+        around: Node,
+        url: str,
+        method: str,
+        client: str,
+        instance: str | None,
+        *,
+        method_param: int | None = None,
+        site: CallSite | None = None,
     ) -> None:
         name = self.function_name(around)
-        if not name:
+        param = self.mark_of(url)
+        if not name or param is None:
             return
-        found = _MARK_RE.search(url)
-        if found is None:
+        if name in self.out.wrappers:
+            # A second request of the same function: no wrapper of one URL, a call of its own.
+            self.out.calls.append(site or self.own_call(at, url, method, client, instance))
             return
-        line = around.start_point.row + 1
+        line = at.start_point.row + 1
         self.out.wrappers[name] = Wrapper(
             name=name,
-            key=self.caller(line),
-            param=int(found[1]),
-            template=_MARK_RE.sub("{param}", url),
+            key=self.caller(around.start_point.row + 1),
+            param=param,
+            template=url,
             method=method,
             client=client,
             instance=instance,
+            method_param=method_param,
+            path=self.result.path,
+            line=line,
+            site=site,
         )
+
+    def own_call(
+        self, at: Node, url: str, method: str, client: str, instance: str | None
+    ) -> CallSite:
+        line = at.start_point.row + 1
+        return CallSite(
+            line=line,
+            caller=self.caller(line),
+            method=method,
+            url=_MARK_RE.sub(HOLE, url),
+            url_raw=_text(at)[:MAX_URL],
+            client=client,
+            instance=instance,
+        )
+
+    def marked(self, url: str) -> bool:
+        """Whether a parameter of the function around is in ``url``: written in it, or handed
+        to a URL helper it calls (``request(buildPath(path, params))``)."""
+        return self.mark_of(url) is not None
+
+    def mark_of(self, url: str) -> int | None:
+        """The first parameter in ``url`` (see :meth:`marked`)."""
+        found = _MARK_RE.search(url)
+        if found is not None:
+            return int(found[1])
+        for index in _HELPER_RE.findall(url):
+            for arg in self.out.helper_calls[int(index)].args:
+                found = _MARK_RE.search(_mark_text(arg))
+                if found is not None:
+                    return int(found[1])
+        return None
 
     def maybe_wrapper_call(self, node: Node, name: str, args: Sequence[Node]) -> None:
         """A call that may be to a wrapper (known once every file is read)."""
         if not args:
             return
+        name = self.bound(node, name)
         params, around = self.function_params(node)
         values = tuple(self.url(a, params) for a in args[:4])
         line = node.start_point.row + 1
-        marked = any(v is not None and _MARK in v for v in values)
+        marked = any(v is not None and self.marked(v) for v in values)
+        site = CallSite(
+            line=line,
+            caller=self.caller(line),
+            method="GET",
+            url=None,
+            url_raw=_text(args[0])[:MAX_URL],
+            client="wrapper",
+            wrapper=name,
+            wrapper_args=values,
+        )
         if marked and around is not None and self.function_name(around):
             key = self.caller(around.start_point.row + 1)
-            self.out.pending.append(PendingWrapper(self.function_name(around), key, name, values))
+            self.out.pending.append(
+                PendingWrapper(self.function_name(around), key, name, values, line, site)
+            )
             return
         if not any(v is not None and _looks_like_url(v) for v in values):
             return
-        self.out.calls.append(
-            CallSite(
-                line=line,
-                caller=self.caller(line),
-                method="GET",
-                url=None,
-                url_raw=_text(args[0])[:MAX_URL],
-                client="wrapper",
-                wrapper=name,
-                wrapper_args=values,
-            )
-        )
+        self.out.calls.append(site)
 
 
 # A generated client's file, and the operation in its options type (``Options<xData, ...>``).
@@ -998,6 +1205,24 @@ def _extended(body: Node, params: Sequence[str]) -> dict[str, tuple[int, Node, s
     return found
 
 
+def _param_names(function: Node) -> list[str]:
+    params = function.child_by_field_name("parameters")
+    names: list[str] = []
+    if params is not None:
+        for p in params.named_children:
+            ident = (
+                p
+                if p.type == "identifier"
+                else next((c for c in p.named_children if c.type == "identifier"), None)
+            )
+            names.append(_text(ident) if ident is not None else "")
+    else:
+        single = function.child_by_field_name("parameter")
+        if single is not None:
+            names.append(_text(single))
+    return names
+
+
 def _looks_like_url(text: str) -> bool:
     return text.startswith(("/", "http://", "https://", "{env:", "{import:", "{helper:", "//")) or (
         text.startswith(HOLE + "/")
@@ -1048,6 +1273,7 @@ class _Joiner:
     def __init__(self, project: Project, files: Mapping[str, FileCalls]) -> None:
         self.project = project
         self.files = files
+        self.used: set[tuple[str, str]] = set()  # the wrappers called, by file and name
         configs = project.configs
 
         def read(path: str) -> bytes | None:
@@ -1165,9 +1391,22 @@ class _Joiner:
         if source is None:
             return None
         other, original = source
+        if prop and original != "*" and f"{original}.{prop}" in other.wrappers:
+            return other, other.wrappers[f"{original}.{prop}"]  # useApi.get, of useApi
         wanted = prop if original == "*" and prop else original
         found = other.wrappers.get(wanted)
         return (other, found) if found is not None else None
+
+    def template(self, path: str, wrapper: Wrapper) -> str:
+        """A wrapper's URL as its file resolves it, ``{param}`` where its URL parameter goes
+        (any other parameter of its a hole)."""
+        resolved = self.resolve(path, wrapper.template) or ""
+        return _MARK_RE.sub(lambda m: "{param}" if int(m[1]) == wrapper.param else HOLE, resolved)
+
+
+def _verb(value: str | None) -> str | None:
+    """A method a call site gives a wrapper (``request("POST", ...)``), if it is one."""
+    return value.upper() if value and value.lower() in HTTP_VERBS else None
 
 
 @dataclass(slots=True)
@@ -1183,6 +1422,7 @@ class ClientCall:
     client: str
     via: tuple[str, ...] = ()  # the wrappers it went through
     operation: str | None = None
+    issuer: str | None = None  # who issues it, when not the call site's definition (_issuer)
 
     @property
     def dynamic(self) -> bool:
@@ -1211,26 +1451,33 @@ class CallGraph:
 def _expand(joiner: _Joiner, path: str, site: CallSite) -> ClientCall | None:
     """A call site as a call: a wrapper call through its wrapper, the URL resolved."""
     via: tuple[str, ...] = ()
+    issuer = site.caller
     url, method, client, instance, where = site.url, site.method, site.client, site.instance, path
     if site.wrapper is not None:
         found = joiner.wrapper(path, site.wrapper)
         if found is None:
             return None
         other, wrapper = found
-        value = site.wrapper_args[wrapper.param] if wrapper.param < len(site.wrapper_args) else None
+        args = site.wrapper_args
+        value = args[wrapper.param] if wrapper.param < len(args) else None
         filled = joiner.resolve(path, value)
-        url = joiner.resolve(
-            other.path, wrapper.template.replace("{param}", filled if filled is not None else HOLE)
-        )
+        filled = _unmarked(filled) if filled is not None else HOLE
+        url = joiner.template(other.path, wrapper).replace("{param}", filled)
         method, client, instance, where = (
             wrapper.method,
             wrapper.client,
             wrapper.instance,
             other.path,
         )
-        via = (wrapper.key,)
+        mp = wrapper.method_param
+        if mp is not None:
+            method = (_verb(args[mp]) if mp < len(args) else None) or method
+        via = tuple(key for key, _ in wrapper.chain) or (wrapper.key,)
+        issuer = _issuer(wrapper.chain, site.caller)
+        joiner.used.add((other.path, wrapper.name))
     else:
         url = joiner.resolve(path, url)
+        url = _unmarked(url) if url is not None else None
     base = joiner.base(where, instance)
     if base is not None:
         client = "axios"  # an instance from axios.create()
@@ -1247,7 +1494,33 @@ def _expand(joiner: _Joiner, path: str, site: CallSite) -> ClientCall | None:
         client=client,
         via=via,
         operation=site.operation,
+        issuer=issuer,
     )
+
+
+def _settle_wrappers(files: Mapping[str, FileCalls], joiner: _Joiner) -> None:
+    """A wrapper whose parameter only went to a URL helper is one if the helper puts it in the
+    URL (``buildPath(path, qs)``); else its call is an ordinary call (``withQuery("/x", qs)``)."""
+    for path, f in files.items():
+        for name, wrapper in list(f.wrappers.items()):
+            if wrapper.site is None:
+                shaped = _shapes(joiner.resolve(path, wrapper.template) or "")
+                f.wrappers[name] = replace(wrapper, chain=((wrapper.key, shaped),))
+                continue
+            resolved = joiner.resolve(path, wrapper.template) or ""
+            if not _MARK_RE.search(resolved):
+                resolved = joiner.resolve(path, _through_helpers(wrapper.template, f)) or ""
+            found = _MARK_RE.search(resolved)
+            if found is None:
+                del f.wrappers[name]
+                f.calls.append(wrapper.site)
+            else:
+                f.wrappers[name] = replace(
+                    wrapper,
+                    template=resolved,
+                    param=int(found[1]),
+                    chain=((wrapper.key, _shapes(resolved)),),
+                )
 
 
 def _flatten_wrappers(files: Mapping[str, FileCalls], joiner: _Joiner) -> None:
@@ -1260,25 +1533,86 @@ def _flatten_wrappers(files: Mapping[str, FileCalls], joiner: _Joiner) -> None:
                 inner = joiner.wrapper(path, pending.inner)
                 if inner is None:
                     continue
-                _, wrapper = inner
-                arg = pending.args[wrapper.param] if wrapper.param < len(pending.args) else None
+                other, wrapper = inner
+                args = pending.args
+                arg = args[wrapper.param] if wrapper.param < len(args) else None
+                # Its argument as its file resolves it: a URL helper it hands its parameter
+                # to is evaluated with the parameter marked (``buildPath(path, params)``).
+                resolved = joiner.resolve(path, arg)
+                unknown = False
+                if arg is not None and not _MARK_RE.search(resolved or ""):
+                    # A helper it can't evaluate, handed the parameter (``getApiUrl(url)``):
+                    # the parameter goes on, whatever the helper adds to it unknown (but it
+                    # does make the address: where the request is made).
+                    resolved = joiner.resolve(path, _through_helpers(arg, f))
+                    unknown = _MARK_RE.search(resolved or "") is not None
+                arg = resolved
                 found = _MARK_RE.search(arg or "")
                 if arg is None or found is None:
-                    f.pending.remove(pending)  # its URL parameter isn't one of ours
+                    f.pending.remove(pending)  # its URL parameter isn't one of ours: a call
+                    if pending.site is not None and arg is not None:
+                        f.calls.append(pending.site)
                     continue
+                method, method_param = wrapper.method, None
+                mp = wrapper.method_param
+                if mp is not None and mp < len(args):
+                    given = _MARK_RE.fullmatch(args[mp] or "")
+                    if given:
+                        method_param = int(given[1])
+                    else:
+                        method = _verb(args[mp]) or method
                 f.wrappers[pending.name] = Wrapper(
                     name=pending.name,
                     key=pending.key,
                     param=int(found[1]),
-                    template=wrapper.template.replace("{param}", _MARK_RE.sub("{param}", arg)),
-                    method=wrapper.method,
+                    template=joiner.template(other.path, wrapper).replace("{param}", arg),
+                    method=method,
                     client=wrapper.client,
                     instance=wrapper.instance,
+                    method_param=method_param,
+                    path=path,
+                    line=pending.line,
+                    chain=((pending.key, unknown or _shapes(arg)), *wrapper.chain),
                 )
+                joiner.used.add((other.path, wrapper.name))
                 f.pending.remove(pending)
                 changed = True
         if not changed:
             return
+
+
+def _uncalled(files: Mapping[str, FileCalls], joiner: _Joiner) -> list[ClientCall]:
+    """The requests of wrappers no call site hands a URL: a function whose parameter fills a
+    whole segment of its URL (``deleteBook(id)`` calling ``/books/${id}``) is called with
+    values, not URLs, so its own request is the call, the parameter a hole. One whose
+    parameter is the URL or its path after a base (``fetch(BASE + path)``) issues nothing of
+    its own."""
+    found: list[ClientCall] = []
+    for path, f in sorted(files.items()):
+        for wrapper in f.wrappers.values():
+            if (path, wrapper.name) in joiner.used or not wrapper.line:
+                continue
+            template = joiner.template(path, wrapper)
+            head, _, _ = template.partition("{param}")
+            if not head.endswith("/") or not head.strip("/") or "{param}" not in template:
+                continue
+            url = template.replace("{param}", HOLE)[:MAX_URL]
+            base = joiner.base(path, wrapper.instance)
+            found.append(
+                ClientCall(
+                    key=f"http_client_call {wrapper.method} {url} {path}:{wrapper.line}",
+                    path=path,
+                    line=wrapper.line,
+                    caller=wrapper.key,
+                    method=wrapper.method,
+                    url_raw=url,
+                    url_template=url,
+                    base=base or "",
+                    client="axios" if base is not None else wrapper.client,
+                    issuer=_issuer(wrapper.chain, wrapper.key),
+                )
+            )
+    return found
 
 
 def client_calls(project: Project, files: Mapping[str, FileCalls]) -> CallGraph:
@@ -1287,64 +1621,69 @@ def client_calls(project: Project, files: Mapping[str, FileCalls]) -> CallGraph:
         path: f for path, f in files.items() if not f.server and not (f.empty and not f.pending)
     }
     joiner = _Joiner(project, kept)
+    _settle_wrappers(kept, joiner)
     _flatten_wrappers(kept, joiner)
     report = CallReport()
     nodes: dict[str, GraphNode] = {}
     edges: list[GraphEdge] = []
     calls: list[HttpCall] = []
-    for path, f in sorted(kept.items()):
-        for site in f.calls:
-            call = _expand(joiner, path, site)
-            if call is None:
-                continue
-            report.calls += 1
-            report.by_client[call.client] = report.by_client.get(call.client, 0) + 1
-            report.dynamic += call.dynamic
-            report.through_wrappers += bool(call.via)
-            nodes[call.key] = GraphNode(
-                key=call.key,
-                kind=NodeKind.HTTP_CLIENT_CALL,
-                name=f"{call.method} {call.url_template or call.url_raw}"[:200],
-                path=path,
-                start_line=call.line,
-                end_line=call.line,
-                lang=project_lang(path),
-                attrs={
-                    "method": call.method,
-                    "url_raw": call.url_raw,
-                    "url_template": call.url_template,
-                    "base_ref": call.base or None,
-                    "dynamic": call.dynamic,
-                    "client": call.client,
-                    **({"via": list(call.via)} if call.via else {}),
-                    **({"operation_id": call.operation} if call.operation else {}),
-                },
+    found: list[ClientCall] = [
+        call
+        for path, f in sorted(kept.items())
+        for site in f.calls
+        if (call := _expand(joiner, path, site)) is not None
+    ]
+    found += _uncalled(kept, joiner)
+    for call in found:
+        path = call.path
+        report.calls += 1
+        report.by_client[call.client] = report.by_client.get(call.client, 0) + 1
+        report.dynamic += call.dynamic
+        report.through_wrappers += bool(call.via)
+        nodes[call.key] = GraphNode(
+            key=call.key,
+            kind=NodeKind.HTTP_CLIENT_CALL,
+            name=f"{call.method} {call.url_template or call.url_raw}"[:200],
+            path=path,
+            start_line=call.line,
+            end_line=call.line,
+            lang=project_lang(path),
+            attrs={
+                "method": call.method,
+                "url_raw": call.url_raw,
+                "url_template": call.url_template,
+                "base_ref": call.base or None,
+                "dynamic": call.dynamic,
+                "client": call.client,
+                **({"via": list(call.via)} if call.via else {}),
+                **({"operation_id": call.operation} if call.operation else {}),
+            },
+            owner=path,
+        )
+        edges.append(
+            GraphEdge(
+                call.issuer or call.caller,
+                call.key,
+                EdgeType.ISSUES_REQUEST,
+                Provenance.CONTRACT,
+                evidence_path=path,
+                evidence_line=call.line,
                 owner=path,
             )
-            edges.append(
-                GraphEdge(
-                    call.caller,
-                    call.key,
-                    EdgeType.ISSUES_REQUEST,
-                    Provenance.CONTRACT,
-                    evidence_path=path,
-                    evidence_line=call.line,
-                    owner=path,
-                )
+        )
+        calls.append(
+            HttpCall(
+                key=call.key,
+                method=call.method,
+                url=call.url_template or "",
+                base=call.base,
+                dynamic=call.dynamic,
+                operation_id=call.operation,
+                evidence_path=path,
+                evidence_line=call.line,
+                owner=path,
             )
-            calls.append(
-                HttpCall(
-                    key=call.key,
-                    method=call.method,
-                    url=call.url_template or "",
-                    base=call.base,
-                    dynamic=call.dynamic,
-                    operation_id=call.operation,
-                    evidence_path=path,
-                    evidence_line=call.line,
-                    owner=path,
-                )
-            )
+        )
     return CallGraph(list(nodes.values()), edges, calls, report)
 
 

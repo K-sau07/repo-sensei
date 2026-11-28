@@ -706,7 +706,11 @@ def trace_feature(
         grown: list[_Partial] = []
         for partial in beam:
             here = partial.nodes[-1]
-            steps = [s for s in _steps(index, here, min_conf) if s.there not in partial.nodes]
+            steps = [
+                s
+                for s in _steps(index, here, min_conf)
+                if s.there not in partial.nodes and _from_path(index, partial.nodes, here, s.there)
+            ]
             words = _path_words(partial.hops, wanted)
             steps.sort(
                 key=lambda s: (
@@ -752,6 +756,25 @@ def trace_feature(
         every = [path for found in ups.values() for path in found]
         return TraceResult(entries, goal_node, _returning(index, _best_up(every, wanted)))
     return TraceResult(entries, goal_node, _returning(index, _joined(downs, ups)))
+
+
+def _from_path(index: _Index, path: Sequence[int], here: int, there: int) -> bool:
+    """Whether a step to a request may be taken: a request made through wrappers hangs on the
+    one making its address (``useApi``) but is the call site's (``get(`/books/${id}`)`` in
+    ``useBook``, which uses ``useApi``), so where code reaching ``here`` holds the call site,
+    the request is taken only on a way through that code."""
+    nodes = index.graph.nodes
+    node = nodes[there]
+    if node.kind != NodeKind.HTTP_CLIENT_CALL or node.path is None:
+        return True
+
+    def holds(i: int) -> bool:
+        n = nodes[i]
+        return n.path == node.path and n.start_line <= node.start_line <= n.end_line
+
+    if holds(here) or any(holds(i) for i in path):
+        return True
+    return not any(holds(i) for i, _ in index.into[here])
 
 
 def _wanted(entries: Sequence[Node], feature: str | None, searched: str | None) -> _Feature:

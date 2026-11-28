@@ -760,3 +760,53 @@ def test_the_verb_asked_for_picks_the_request_of_its_method() -> None:
     assert method("add invoice") == "POST /api/invoices"
     assert method("update invoice") == "PATCH /api/invoices/{id}"
     assert method(None) == "PATCH /api/invoices/{id}"  # the surer; "view" is no verb asked
+
+
+def test_a_request_made_through_a_shared_hook_is_on_the_way_through_its_call_site() -> None:
+    """``useApi`` issues the requests made with it, but ``GET /books/{}`` is made in ``useBook``
+    (its line is in ``useBook``) and ``GET /shelves`` in ``useShelves``: from each page the path
+    goes through ``useApi`` to its own hook's request, never the other one's."""
+
+    def hook(name: str, start: int, end: int) -> Node:
+        key = f"ts hooks.ts/{name}()."
+        return Node(key, NodeKind.HOOK.value, name, name, "hooks.ts", start, end, "", "ui")
+
+    use_api, use_book, use_shelves = (
+        hook("useApi", 1, 3),
+        hook("useBook", 5, 8),
+        hook("useShelves", 10, 13),
+    )
+    book_page = _node("ts book.tsx/BookPage().", NodeKind.COMPONENT, path="book.tsx", lane_="ui")
+    shelf_page = _node(
+        "ts shelf.tsx/ShelfPage().", NodeKind.COMPONENT, path="shelf.tsx", lane_="ui"
+    )
+    book_call, shelf_call = _request("GET", "/books/{}", 6), _request("GET", "/shelves", 11)
+    book, shelves = _endpoint("GET", "/books/{id}"), _endpoint("GET", "/shelves")
+    read_book, list_shelves = _handler("read_book"), _handler("list_shelves")
+    sure = 0.9
+    edges = [
+        (book_page, use_book, _edge(EdgeType.USES_HOOK, sure)),
+        (shelf_page, use_shelves, _edge(EdgeType.USES_HOOK, sure)),
+        (use_book, use_api, _edge(EdgeType.USES_HOOK, sure)),
+        (use_shelves, use_api, _edge(EdgeType.USES_HOOK, sure)),
+        (use_api, book_call, _edge(EdgeType.ISSUES_REQUEST, 1.0)),
+        (use_api, shelf_call, _edge(EdgeType.ISSUES_REQUEST, 1.0)),
+        (book_call, book, _edge(EdgeType.TARGETS, sure)),
+        (shelf_call, shelves, _edge(EdgeType.TARGETS, sure)),
+        (book, read_book, _edge(EdgeType.HANDLED_BY, sure)),
+        (shelves, list_shelves, _edge(EdgeType.HANDLED_BY, sure)),
+        (read_book, _table("book"), _edge(EdgeType.READS, sure)),
+        (list_shelves, _table("shelf"), _edge(EdgeType.READS, sure)),
+    ]
+    nodes = {n.symbol_key: n for edge in edges for n in edge[:2]}
+    graph = _graph(list(nodes.values()), [(a.symbol_key, b.symbol_key, e) for a, b, e in edges])
+    for page, made_in, table in [
+        (book_page, use_book, "book"),
+        (shelf_page, use_shelves, "shelf"),
+    ]:
+        paths = trace_feature(graph, page.symbol_key).paths
+        assert paths
+        for path in paths:
+            names = [h.node.name for h in path.hops]
+            assert names[:3] == [page.name, made_in.name, "useApi"]
+            assert names[-1] == table
