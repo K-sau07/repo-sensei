@@ -296,6 +296,57 @@ def test_tables_are_checked_against_the_migrations(repo: tuple[OrmGraph, set[str
     assert "column audit_log.event" in nodes
 
 
+def test_flask_sqlalchemy_query_property_reads_its_models_table() -> None:
+    source = textwrap.dedent(
+        """
+        from flask_sqlalchemy import SQLAlchemy
+
+        db = SQLAlchemy()
+
+
+        class Author(db.Model):
+            __tablename__ = "authors"
+            id = db.Column(db.Integer, primary_key=True)
+
+            @classmethod
+            def by_name(cls, name):
+                return cls.query.filter(cls.name == name).first()
+
+
+        class Book(db.Model):
+            __tablename__ = "books"
+            id = db.Column(db.Integer, primary_key=True)
+
+
+        class OwnedMixin:
+            @classmethod
+            def mine(cls, owner):
+                return cls.query.filter(cls.owner == owner)
+
+
+        def list_books():
+            return Book.query.order_by(Book.id).all()
+
+
+        def rename_book(book_id, title):
+            book = Book.query.get(book_id)
+            book.title = title
+            db.session.add(book)
+
+
+        def search(request):
+            return request.query.get("q")
+        """
+    ).lstrip()
+    graph, _ = _graph({"library/models.py": source.encode()})
+    assert _hops(graph) == {
+        ("Author#by_name().", "reads", "authors"),  # cls.query in the model's own method
+        ("list_books().", "reads", "books"),
+        ("rename_book().", "reads", "books"),
+        ("rename_book().", "writes", "books"),  # book = Book.query.get(...)
+    }  # a mixin's cls.query and request.query: no model
+
+
 def test_a_file_without_models_or_queries_adds_nothing() -> None:
     graph, _ = _graph({"util.py": b"def add(a, b):\n    return a + b\n"})
     assert (graph.nodes, graph.edges) == ([], [])
