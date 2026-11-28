@@ -396,8 +396,10 @@ def test_the_implementation_reaches_its_repository_and_the_library_methods_it_in
         # @RequiredArgsConstructor on a @Service: its final fields are injected
         (11, "injects", "CartServiceImpl#", REPOSITORY, IR, 0.9),
         (12, "injects", "CartServiceImpl#", AUDIT, IR, 0.9),
-        # findById: JpaRepository's (orElseThrow on what a library returns: not followed)
+        # findById: JpaRepository's (orElseThrow on what a library returns: not followed),
+        # and the repository interface it is called on (the framework implements it)
         (16, "calls", "CartServiceImpl#load().", f"java:{JPA}.findById", IR, 0.9),
+        (16, "calls", "CartServiceImpl#load().", REPOSITORY, IR, 0.9),
         (21, "calls", "CartServiceImpl#addItem().", f"{IMPL}load().", IR, 0.9),  # implicit this
         # a nested class's constructor, then a method of the local's declared type
         (22, "calls", "CartServiceImpl#addItem().", f"{CART}Line#Line().", IR, 0.9),
@@ -407,6 +409,7 @@ def test_the_implementation_reaches_its_repository_and_the_library_methods_it_in
         (24, "calls", "CartServiceImpl#addItem().", f"{AUDIT}record().~1", IR, 0.9),
         (25, "calls", "CartServiceImpl#addItem().", f"{IMPL}check().", IR, 0.9),  # the override
         (26, "calls", "CartServiceImpl#addItem().", f"java:{JPA}.save", IR, 0.9),
+        (26, "calls", "CartServiceImpl#addItem().", REPOSITORY, IR, 0.9),
         (31, "calls", "CartServiceImpl#addItem().~1", f"{IMPL}addItem().", IR, 0.9),
         (36, "calls", "CartServiceImpl#check().", f"{BASE}check().", IR, 0.9),  # super
         (37, "calls", "CartServiceImpl#check().", f"{REPOSITORY}findByOwnerName().", IR, 0.9),
@@ -416,6 +419,12 @@ def test_the_implementation_reaches_its_repository_and_the_library_methods_it_in
     inherited = [e for e in edges if e.dst.startswith(f"external_symbol java:{JPA}.")]
     assert {e.dst.rsplit(".", 1)[-1] for e in inherited} == {"findById", "save"}
     assert all({k: e.attrs[k] for k in receiver} == receiver for e in inherited)
+    to_repository = {
+        (e.evidence_line, e.attrs["method"], e.attrs["inherited"])
+        for e in edges
+        if e.type is EdgeType.CALLS and e.dst == _key(REPOSITORY)
+    }
+    assert to_repository == {(16, "findById", JPA), (26, "save", JPA)}
 
 
 def test_static_imports_this_references_and_unknown_receivers(app: Any) -> None:
@@ -1028,3 +1037,146 @@ def test_a_static_import_and_a_qualified_name_reach_their_own_modules_class() ->
         for kind in (EdgeType.CALLS, EdgeType.IMPORTS)
         for module in ("billing", "shop")
     }
+
+
+# ---------------------------------------------------------------- 3.31
+
+
+_BUILDERS = "org.springframework.security.config.annotation.authentication.builders"
+_SIGN_IN = """\
+package com.example.store.web;
+
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import BUILDERS.AuthenticationManagerBuilder;
+
+public class SignIn {
+    private final AuthenticationManagerBuilder builder;
+    private final AuthenticationManager manager;
+
+    public SignIn(AuthenticationManagerBuilder builder, AuthenticationManager manager) {
+        this.builder = builder;
+        this.manager = manager;
+    }
+
+    public Object viaBuilder(String name, String secret) {
+        var token = new UsernamePasswordAuthenticationToken(name, secret);
+        return builder.getObject().authenticate(token);
+    }
+
+    public Object viaManager(UsernamePasswordAuthenticationToken token) {
+        return manager.authenticate(token);
+    }
+}
+""".replace("BUILDERS", _BUILDERS)
+
+
+def _details(name: str, *, primary: bool = False) -> str:
+    marks = "@Service\n@Primary\n" if primary else "@Service\n"
+    return (
+        "package com.example.store.security;\n\n"
+        "import org.springframework.context.annotation.Primary;\n"
+        "import org.springframework.security.core.userdetails.UserDetails;\n"
+        "import org.springframework.security.core.userdetails.UserDetailsService;\n"
+        "import org.springframework.stereotype.Service;\n\n"
+        f"{marks}public class {name} implements UserDetailsService {{\n"
+        "    @Override\n"
+        "    public UserDetails loadUserByUsername(String login) { return null; }\n"
+        "}\n"
+    )
+
+
+def _sign_in_edges(
+    files: Mapping[str, str], tests: Mapping[str, str] | None = None
+) -> set[tuple[str, str, str, float]]:
+    """SignIn's edges into the repository's security code: (caller, target, how, confidence);
+    ``tests`` are files under ``src/test/java``."""
+    facts = _facts({"web/SignIn.java": _SIGN_IN, **files})
+    facts |= _facts(tests or {}, "src/test/java/com/example/store")
+    _, edges, _ = java.resolve(Project(frozenset(facts)), facts)
+    return {
+        (
+            e.src.rsplit("#", 1)[-1],
+            _short(e.dst).replace("java src/test/java/com/example/store/", "test:"),
+            e.provenance.value,
+            round(e.confidence or 0, 3),
+        )
+        for e in edges
+        if e.type is EdgeType.CALLS and "/security/" in e.dst
+    }
+
+
+def test_authenticating_reaches_the_user_details_service_bean() -> None:
+    """Spring Security's AuthenticationManager asks the application's UserDetailsService bean
+    (through its DaoAuthenticationProvider): the call links to its loadUserByUsername, whether
+    the manager is injected or comes from AuthenticationManagerBuilder.getObject(); a test's
+    implementation is never the bean."""
+    found = _sign_in_edges(
+        {"security/Accounts.java": _details("Accounts")},
+        {"security/Fake.java": _details("Fake")},
+    )
+    load = "security/Accounts.java/Accounts#loadUserByUsername()."
+    assert found == {
+        ("viaBuilder().", load, RH, 0.7),
+        ("viaManager().", load, RH, 0.7),
+    }
+
+
+def test_several_user_details_services_split_the_link_and_a_provider_comes_first() -> None:
+    """Two beans of the type, neither @Primary: each is as likely (Spring would want one named);
+    a @Primary one is the one. An AuthenticationProvider of the application's replaces the
+    provider that asks the UserDetailsService: authenticate reaches it."""
+    two = {"security/A.java": _details("A"), "security/B.java": _details("B")}
+    assert {(c, t, conf) for c, t, _, conf in _sign_in_edges(two) if c == "viaManager()."} == {
+        ("viaManager().", "security/A.java/A#loadUserByUsername().", 0.35),
+        ("viaManager().", "security/B.java/B#loadUserByUsername().", 0.35),
+    }
+    primary = {**two, "security/A.java": _details("A", primary=True)}
+    assert {t for c, t, _, _ in _sign_in_edges(primary) if c == "viaManager()."} == {
+        "security/A.java/A#loadUserByUsername()."
+    }
+    provider = (
+        "package com.example.store.security;\n\n"
+        "import org.springframework.security.authentication.AuthenticationProvider;\n"
+        "import org.springframework.security.core.Authentication;\n"
+        "import org.springframework.stereotype.Component;\n\n"
+        "@Component\n"
+        "public class Tokens implements AuthenticationProvider {\n"
+        "    public Authentication authenticate(Authentication a) { return a; }\n"
+        "    public boolean supports(Class<?> type) { return true; }\n"
+        "}\n"
+    )
+    found = _sign_in_edges({**two, "security/Tokens.java": provider})
+    assert {t for c, t, _, _ in found if c == "viaManager()."} == {
+        "security/Tokens.java/Tokens#authenticate()."
+    }
+
+
+def test_an_overload_is_picked_by_what_a_call_given_as_its_argument_returns() -> None:
+    """``fetch(findOne(id))``: findOne is declared to return an Optional, so the Optional
+    overload, not each of the three at a third of the confidence."""
+    shelf = """\
+package com.example.store.service;
+
+import java.util.List;
+import java.util.Optional;
+
+public class Shelf {
+    Optional<String> findOne(long id) { return Optional.empty(); }
+    List<String> findAll() { return List.of(); }
+
+    Optional<String> fetch(Optional<String> one) { return one; }
+    List<String> fetch(List<String> many) { return many; }
+    String fetch(String title) { return title; }
+
+    Optional<String> one(long id) { return fetch(findOne(id)); }
+    List<String> all() { return this.fetch(this.findAll()); }
+}
+"""
+    _, edges, _ = _resolve({"service/Shelf.java": shelf})
+    fetches = {
+        (e.src.rsplit("#", 1)[-1], e.dst.rsplit("#", 1)[-1], e.confidence)
+        for e in edges
+        if e.type is EdgeType.CALLS and "#fetch()." in e.dst
+    }
+    assert fetches == {("one().", "fetch().", 0.9), ("all().", "fetch().~1", 0.9)}

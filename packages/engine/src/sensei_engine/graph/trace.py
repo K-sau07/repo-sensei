@@ -365,6 +365,36 @@ def _steps(index: _Index, here: int, min_conf: float) -> list[_Step]:
     return steps
 
 
+ACCESS_EDGES = frozenset({EdgeType.READS, EdgeType.WRITES})
+
+
+def _as_called(
+    index: _Index, here: int, into: Edge | None, steps: list[_Step], min_conf: float
+) -> list[_Step]:
+    """The steps on from what a call reached, a table each by the access evidenced at that very
+    call when there is one: a repository called for an inherited method reads its table where
+    the call is a ``findAll`` and writes it where it is a ``save`` (3.26), whatever it does
+    elsewhere (:func:`_steps` takes a node's surest access, a write over a read)."""
+    if into is None or into.type is not EdgeType.CALLS or into.evidence_path is None:
+        return steps
+    site = (into.evidence_path, into.evidence_line)
+    at_call = {
+        there: edge
+        for there, edge in index.out[here]
+        if edge.type in ACCESS_EDGES
+        and (edge.evidence_path, edge.evidence_line) == site
+        and edge.confidence >= min_conf
+    }
+    if not at_call:
+        return steps
+    return [
+        replace(s, edge=at_call[s.there], edge_type=at_call[s.there].type)
+        if s.there in at_call and s.edge.type in ACCESS_EDGES
+        else s
+        for s in steps
+    ]
+
+
 def _writes_over(edge: Edge, held: Edge) -> bool:
     """Code that reads a table and writes it (finds a row, then saves it) changes it: its write,
     as sure as its read, is the step."""
@@ -618,9 +648,23 @@ def _score(
         _detours(hops),
         -_affinity(hops, feature),
         -confidence,
+        -_as_requested(hops),
         -layers,
         len(hops),
     )
+
+
+def _as_requested(hops: Sequence[TraceHop]) -> int:
+    """1 when a path that went through a request changing data (``POST``, ``PUT``, ``PATCH``,
+    ``DELETE``) ends writing its table: of two as sure ways from its handler, the user saved
+    rather than the role looked up on the way (3.26). 0 otherwise: a read is no worse a way to
+    end for a request that only reads."""
+    if not hops or hops[-1].edge_type is not EdgeType.WRITES:
+        return 0
+    for hop in reversed(hops):
+        if hop.node.kind in REQUEST_KINDS:
+            return int(hop.node.name.partition(" ")[0].upper() != "GET")
+    return 0
 
 
 def _detours(hops: Sequence[TraceHop]) -> int:
@@ -707,6 +751,7 @@ def trace_feature(
         for partial in beam:
             here = partial.nodes[-1]
             steps = [s for s in _steps(index, here, min_conf) if s.there not in partial.nodes]
+            steps = _as_called(index, here, partial.hops[-1].edge, steps, min_conf)
             words = _path_words(partial.hops, wanted)
             steps.sort(
                 key=lambda s: (
@@ -826,6 +871,7 @@ def _best(paths: Sequence[TracePath], feature: _Feature) -> list[TracePath]:
             _detours(p.hops),
             -_affinity(p.hops, feature),
             -p.confidence,
+            -_as_requested(p.hops),
             -len(p.layers),
             len(p.hops),
             [h.node.symbol_key for h in p.hops],
