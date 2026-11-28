@@ -10,9 +10,11 @@ Two passes. :func:`scan` reads one parsed file (no other file needed) and finds:
   of the non-table classes it inherits included; relationships and ``ClassVar``s aren't columns;
 - ``Table("name", metadata, Column("c"), ...)`` objects;
 - **query sites**, in the function they are in: ``select(M)``, ``.select_from(M)``,
-  ``.join(M)``, ``session.query(M)`` and ``session.get(M, …)`` read; ``insert/update/delete(M)``
-  write; ``session.add/add_all/delete/merge(x)`` write the model ``x`` is, when the function
-  says: ``x = M(...)``, ``M.model_validate(...)``, ``session.get(M, …)``, a call to a function
+  ``.join(M)``, ``session.query(M)``, ``session.get(M, …)`` and Flask-SQLAlchemy's query
+  property (``M.query.filter(...)``; ``cls.query`` in a method of the model, 3.28) read;
+  ``insert/update/delete(M)`` write; ``session.add/add_all/delete/merge(x)`` write the model
+  ``x`` is, when the function says: ``x = M(...)``, ``M.model_validate(...)``,
+  ``session.get(M, …)``, a chain on ``M.query`` (``M.query.get(id)``), a call to a function
   annotated to return ``M``, or a parameter annotated ``M`` (through ``Optional``,
   ``Annotated`` and module-level aliases such as ``CurrentUser = Annotated[User, ...]``);
 - **raw SQL**: a string literal passed to ``text(...)``, ``.execute(...)`` or
@@ -335,6 +337,8 @@ class _Scanner:
                 self.returns(node)
             elif node.type == "call":
                 self.call(node)
+            elif node.type == "attribute":
+                self.query_property(node)
         for statement in tree.root_node.named_children:
             assignment = statement.named_children[0] if statement.named_children else None
             if statement.type == "expression_statement" and assignment is not None:
@@ -715,6 +719,46 @@ class _Scanner:
         elif name in _SQL_METHODS:
             self.sql(args, line, name)
 
+    def query_property(self, node: Node) -> None:
+        """Flask-SQLAlchemy's ``M.query`` (``M.query.filter(...)``): a read of ``M``'s table."""
+        model = self.queried(node)
+        if model is not None:
+            self.access(model, write=False, line=self.line(node), via="Model.query")
+
+    def queried(self, node: Node) -> str | None:
+        """The model ``<M>.query`` queries: ``M``, ``models.M``, or ``cls`` in a method of the
+        class (a model's classmethod; a mixin's stays unknown)."""
+        attribute = node.child_by_field_name("attribute")
+        target = node.child_by_field_name("object")
+        if attribute is None or target is None or self.text(attribute) != "query":
+            return None
+        if target.type == "identifier" and self.text(target) == "cls":
+            owner = next((p for p in ancestors(node) if p.type == "class_definition"), None)
+            name = owner.child_by_field_name("name") if owner is not None else None
+            return self.text(name) if name is not None else None
+        if target.type not in ("identifier", "attribute"):
+            return None
+        text = self.text(target)
+        return text if text.rsplit(".", 1)[-1][:1].isupper() else None
+
+    def query_value(self, node: Node) -> str | None:
+        """The model a chain on ``M.query`` gives (``M.query.filter(...).first()``, ``.get(id)``,
+        ``.one()``): what ``x = ...`` holds."""
+        here: Node | None = node
+        for _ in range(MAX_NAME):
+            if here is None:
+                return None
+            if here.type == "call":
+                here = here.child_by_field_name("function")
+            elif here.type == "attribute":
+                found = self.queried(here)
+                if found is not None:
+                    return found
+                here = here.child_by_field_name("object")
+            else:
+                return None
+        return None
+
     def sql(self, args: Sequence[Node], line: int, via: str) -> None:
         text = self.string(args[0]) if args else None
         if text and looks_like_sql(text):
@@ -772,6 +816,9 @@ class _Scanner:
         """The model a call's value is: ``M(...)``, ``M.model_validate(...)``,
         ``session.get(M, …)``; ``f()`` for what a function returns (resolved when linking)."""
         function = node.child_by_field_name("function") if node.type == "call" else None
+        queried = self.query_value(node) if function is not None else None
+        if queried is not None:
+            return queried
         if function is not None and function.type == "identifier":
             name = self.text(function)
             return name if name[:1].isupper() else f"{name}()"
