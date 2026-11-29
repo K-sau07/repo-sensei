@@ -330,10 +330,22 @@ def test_the_folders_are_cut_so_no_code_is_left_off() -> None:
     folders = ["app/big", "app/core/a", "app/core/b", "app/core/c", "app/web/x", "app/web/y"]
     graph = _module_graph(folders)
     member = modules_of(graph, grouping(["app/pyproject.toml"], []))
-    cut = _cut(graph, member, limit=3)
+    layers = ["service"] * len(member)
+    cut = _cut(graph, member, layers, limit=3)
     assert cut.folders == {"app/big", "app/core", "app/web"}
     assert all(cut.of(folder) is not None for folder in member)
-    assert _cut(graph, member).folders == set(folders)  # room for every one
+    assert _cut(graph, member, layers).folders == set(folders)  # room for every one
+    # By size, app/core opens first; holding pages and API routes, app/web goes before it.
+    assert _cut(graph, member, layers, limit=5).folders == {
+        "app/big", "app/core/a", "app/core/b", "app/core/c", "app/web",
+    }  # fmt: skip
+    tiered = [
+        {"app/web/x": "ui", "app/web/y": "handler"}.get(folder or "", "service")
+        for folder in member
+    ]
+    assert _cut(graph, member, tiered, limit=5).folders == {
+        "app/big", "app/core", "app/web/x", "app/web/y",
+    }  # fmt: skip
 
 
 def test_a_part_of_several_modules_opens_into_them() -> None:
@@ -367,3 +379,60 @@ def test_a_part_of_several_modules_opens_into_them() -> None:
     assert all(not e.src.startswith("module:") for e in top.edges)
     assert "Routes" not in mermaid(spec)
     assert DiagramSpec.from_json(spec.as_json()) == spec
+
+
+def test_tests_and_tooling_are_not_drawn_and_the_data_layer_is_one_part() -> None:
+    """The e2e tests calling the API and the seed script writing the tables are not the app;
+    the schema's folders (``prisma``, ``db``) are its one data part."""
+
+    def made(key: str, path: str, kind: NodeKind = NodeKind.FUNCTION) -> Node:
+        name = key.rsplit("/", 1)[-1]
+        return Node(key, kind.value, name, name, path, 1, 5, "typescript")
+
+    nodes = [
+        made("ts web/pages/Home.tsx/Home", "web/pages/Home.tsx", NodeKind.COMPONENT),
+        made("ts tests/api/items.spec.ts/t", "tests/api/items.spec.ts"),
+        made("ts scripts/seed.ts/seed", "scripts/seed.ts"),
+        made("ts web/pages/Home.test.tsx/t", "web/pages/Home.test.tsx"),
+        made("prisma prisma/schema.prisma/Item", "prisma/schema.prisma", NodeKind.ORM_MODEL),
+        made("sql db/postgresql/items.sql/item", "db/postgresql/items.sql", NodeKind.TABLE),
+    ]
+    facts = facts_of(GraphSnapshot(nodes, []), grouping(["package.json"], []))
+    assert {p.id for p in facts.parts} == {"web/pages", "prisma", "db/postgresql"}
+    names = {(c.name, c.role, c.modules) for c in plain(facts)}
+    assert ("Data", "data", ("db/postgresql", "prisma")) in names or (
+        "Data", "data", ("prisma", "db/postgresql"),
+    ) in names  # fmt: skip
+
+
+def test_a_modules_tier_is_what_its_code_does_not_where_its_folder_is() -> None:
+    """A full-stack app's API routes and queries sit under its pages' folder, among schemas
+    and helpers: the folder serving endpoints is the API, the one reading tables a service."""
+
+    def made(key: str, path: str, kind: NodeKind = NodeKind.VARIABLE) -> Node:
+        name = key.rsplit("/", 1)[-1]
+        return Node(key, kind.value, name, name, path, 1, 5, "typescript", "ui")
+
+    route, query = "web/app/api/items/route.ts", "web/queries/items.ts"
+    nodes = [
+        made("ts web/app/page.tsx/Page", "web/app/page.tsx", NodeKind.COMPONENT),
+        made(f"ts {route}/GET", route, NodeKind.FUNCTION),
+        *[made(f"ts {route}/schema{i}", route) for i in range(4)],
+        made("api_endpoint GET /api/items", route, NodeKind.API_ENDPOINT),
+        made(f"ts {query}/listItems", query, NodeKind.FUNCTION),
+        *[made(f"ts {query}/helper{i}", query) for i in range(4)],
+        made("table item", "prisma/schema.prisma", NodeKind.TABLE),
+    ]
+    at = {n.symbol_key: i for i, n in enumerate(nodes)}
+    edges = [
+        ("api_endpoint GET /api/items", f"ts {route}/GET", EdgeType.HANDLED_BY),
+        (f"ts {route}/GET", f"ts {query}/listItems", EdgeType.CALLS),
+        (f"ts {query}/listItems", "table item", EdgeType.READS),
+    ]
+    graph = GraphSnapshot(nodes, [(at[a], at[b], _edge(t)) for a, b, t in edges])
+    facts = facts_of(graph, grouping(["web/package.json"], []))
+    tiers = {p.id: p.tier for p in facts.parts}
+    assert tiers == {
+        "web/app": "frontend", "web/app/api/items": "api", "web/queries": "service",
+        "prisma": "data",
+    }  # fmt: skip

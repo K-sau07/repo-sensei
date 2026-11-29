@@ -56,7 +56,7 @@ from sensei_engine.diagrams import (
     Step,
 )
 from sensei_engine.graph.snapshot import Edge, GraphSnapshot, Node
-from sensei_engine.graph.trace import layer_of
+from sensei_engine.graph.trace import TEST_PATH, layer_of
 from sensei_engine.llm.anthropic_client import (
     AnthropicClient,
     LLMError,
@@ -103,6 +103,11 @@ ICONS: tuple[str, ...] = (
 TIER_OF: Mapping[str, Role] = {
     "ui": "frontend", "state": "frontend", "client": "frontend", "route": "api",
     "handler": "api", "service": "service", "db": "data", "other": "other",
+}  # fmt: skip
+# A part named for its tier, when its folder's name is another part's too ("API (src)").
+TIER_NAMES: Mapping[str, str] = {
+    "frontend": "Web app", "api": "API", "service": "Services", "worker": "Workers",
+    "data": "Data", "other": "Other",
 }  # fmt: skip
 ROLE_ICON: Mapping[str, str] = {
     "frontend": "monitor", "api": "server", "service": "cog", "worker": "workflow",
@@ -368,27 +373,120 @@ def modules_of(graph: GraphSnapshot, roots: Grouping) -> list[str | None]:
     return member
 
 
-def _cut(graph: GraphSnapshot, member: list[str | None], limit: int = MAX_PARTS) -> Cut:
-    """The folders the app's code is drawn in: at most ``limit``, holding all of it. From the
-    top, the largest folder is opened into its subfolders while they fit (one holding code of
-    its own stays, for that code; one with no code and a single subfolder is passed through).
-    Code in a layer counts (tests and tooling only in an app with none)."""
+# Code that is not the app: tests, and the tooling around it (scripts, Docker files, docs,
+# examples, fixtures). It is not drawn.
+NOT_THE_APP = re.compile(
+    r"(^|/)(scripts?|tools?|tooling|bin|docker|\.github|\.circleci|docs?|examples?|"
+    r"benchmarks?|fixtures?|mocks?|__mocks__|stories|storybook)/"
+)
+
+
+def _left_out(node: Node, folder: str | None) -> bool:
+    """Whether code is left off the architecture: a test's, or tooling's (by its folder, or a
+    fact's: the folder of the code it is bound to)."""
+    if folder is None:
+        return True
+    where = f"{folder}/"
+    return bool(
+        TEST_PATH.search(where)
+        or NOT_THE_APP.search(where)
+        or (node.path is not None and TEST_PATH.search(node.path))
+    )
+
+
+def _layers(graph: GraphSnapshot) -> list[str]:
+    """Each node's layer, as a trace's; a function an endpoint is handled by is the API's,
+    wherever its file is (a Next.js route file's ``GET``, under the app's pages)."""
+    handled = {
+        b
+        for _, b, i in graph.graph.weighted_edge_list()
+        if graph.edges[i].type is EdgeType.HANDLED_BY
+    }
+    return ["handler" if i in handled else layer_of(n, None) for i, n in enumerate(graph.nodes)]
+
+
+# What says a module's tier, whatever its folder: what its code is or does.
+TELLING_KINDS = frozenset({
+    "component", "hook", "http_client_call", "api_endpoint", "graphql_operation", "rpc_method",
+    "table", "orm_model", "topic",
+})  # fmt: skip
+
+
+def _votes(graph: GraphSnapshot) -> list[str | None]:
+    """Each node's say in its module's tier, by what it is or does (None: none): a function an
+    endpoint is handled by is the API's, a component, hook or request the frontend's, a table
+    or model the data's, a function reading or writing one a service's. A full-stack app's
+    folders say little (a Next.js app's route files and queries are all under its pages)."""
+    handled: set[int] = set()
+    stores: set[int] = set()
+    for a, b, i in graph.graph.weighted_edge_list():
+        kind = graph.edges[i].type
+        if kind is EdgeType.HANDLED_BY:
+            handled.add(b)
+        elif kind in (EdgeType.READS, EdgeType.WRITES):
+            stores.add(a)
+    found: list[str | None] = []
+    for i, node in enumerate(graph.nodes):
+        if i in handled:
+            found.append("handler")
+        elif node.kind in TELLING_KINDS:
+            found.append(layer_of(node, None))
+        elif i in stores:
+            found.append("service")
+        else:
+            found.append(None)
+    return found
+
+
+MIXED = 0.15  # a folder's second tier, at least this share of its code: it holds two tiers
+
+
+def _weights(
+    member: Sequence[str | None], layers: Sequence[str], votes: Sequence[str | None]
+) -> tuple[Counter[str], defaultdict[str, Counter[str]]]:
+    """Each folder's code in a layer (every node's, in an app with none), and its tiers."""
     weights: Counter[str] = Counter()
-    for node, folder in zip(graph.nodes, member, strict=True):
-        if folder is not None and layer_of(node, None) != "other":
+    tiers: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    for folder, layer, vote in zip(member, layers, votes, strict=True):
+        if folder is not None and layer != "other":
             weights[folder] += 1
+            if vote is not None:
+                tiers[folder][TIER_OF.get(vote, "other")] += 1
     if not weights:
         weights.update(folder for folder in member if folder is not None)
+    return weights, tiers
+
+
+def _cut(
+    graph: GraphSnapshot,
+    member: list[str | None],
+    layers: list[str],
+    limit: int = MAX_PARTS,
+    votes: Sequence[str | None] | None = None,
+) -> Cut:
+    """The folders the app's code is drawn in: at most ``limit``, holding all of it. From the
+    top, a folder holding two tiers' code (pages and API routes) is opened first, then the
+    largest, into its subfolders while they fit (one holding code of its own stays, for that
+    code; one with no code and a single subfolder is passed through). Code in a layer counts
+    (the rest only in an app with none)."""
+    weights, tiers = _weights(member, layers, votes if votes is not None else layers)
     total: Counter[str] = Counter()
     children: defaultdict[str, set[str]] = defaultdict(set)
-    for folder, n in weights.items():
+    for folder, n in list(weights.items()):
         total[folder] += n
+        held = Counter(tiers[folder])
         at: str = folder
         while at != TOP:
             up: str = posixpath.dirname(at) or TOP
             children[up].add(at)
             total[up] += n
+            if up != folder:
+                tiers[up] += held
             at = up
+
+    def mixed(folder: str) -> bool:
+        counts = sorted(tiers[folder].values(), reverse=True)
+        return len(counts) > 1 and counts[1] >= MIXED * total[folder]
 
     def through(folder: str) -> str:
         while not weights[folder] and len(children[folder]) == 1:
@@ -398,7 +496,7 @@ def _cut(graph: GraphSnapshot, member: list[str | None], limit: int = MAX_PARTS)
     cut = {through(TOP)} if total else set[str]()
     opened: set[str] = set()
     while True:
-        for folder in sorted(cut - opened, key=lambda f: (-total[f], f)):
+        for folder in sorted(cut - opened, key=lambda f: (not mixed(f), -total[f], f)):
             if not children[folder]:
                 continue
             parts = {through(c) for c in children[folder]}
@@ -447,15 +545,26 @@ def _tier(counts: Counter[str], *, serves: bool = True) -> Role:
     return TIER_OF.get(ranked[0][1], "other") if ranked else "other"
 
 
-def _parts(graph: GraphSnapshot, member: list[str | None]) -> list[Part]:
-    """The largest modules, each in its tier, with what it holds."""
+def _parts(
+    graph: GraphSnapshot,
+    member: list[str | None],
+    of: list[str],
+    votes: Sequence[str | None] | None = None,
+) -> list[Part]:
+    """The largest modules, each in its tier (by what its code is or does, :func:`_votes`;
+    else by ``of``, each node's layer), with what it holds."""
     sizes: Counter[str] = Counter()
     layers: defaultdict[str, Counter[str]] = defaultdict(Counter)
-    for node, group in zip(graph.nodes, member, strict=True):
+    said: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    for layer, vote, group in zip(of, votes or [None] * len(of), member, strict=True):
         if group is not None:
             sizes[group] += 1
-            layers[group][layer_of(node, None)] += 1
-    tiers: dict[str, Role] = {group: _tier(layers[group]) for group in sizes}
+            layers[group][layer] += 1
+            if vote is not None:
+                said[group][vote] += 1
+    tiers: dict[str, Role] = {
+        group: _tier(said[group]) if said[group] else _tier(layers[group]) for group in sizes
+    }
     ranked = sorted(sizes, key=lambda group: (-sizes[group], group))
     layered = [group for group in ranked if tiers[group] != "other"]
     chosen = (layered if len(layered) >= MIN_PARTS_IN_LAYERS else ranked)[:MAX_PARTS]
@@ -470,7 +579,7 @@ def _parts(graph: GraphSnapshot, member: list[str | None]) -> list[Part]:
         listed = sorted(set(members[group]))
         tier = tiers[group]
         if tier == "api" and not any(kind in ENDPOINTS for _, _, kind in listed):
-            tier = _tier(layers[group], serves=False)
+            tier = _tier(said[group] or layers[group], serves=False)
         parts.append(
             Part(
                 group, group, tier, sizes[group],
@@ -562,9 +671,15 @@ def _outside(graph: GraphSnapshot, kept: set[str], cut: Cut) -> list[Outside]:
 
 def facts_of(graph: GraphSnapshot, roots: Grouping) -> Facts:
     """The modules, their lines and the outside systems (see the module)."""
-    cut = _cut(graph, modules_of(graph, roots))
-    member = [cut.of(folder) for folder in modules_of(graph, roots)]
-    found = _parts(graph, member)
+    folders = [
+        None if _left_out(node, folder) else folder
+        for node, folder in zip(graph.nodes, modules_of(graph, roots), strict=True)
+    ]
+    layers = _layers(graph)
+    votes = _votes(graph)
+    cut = _cut(graph, folders, layers, votes=votes)
+    member = [cut.of(folder) for folder in folders]
+    found = _parts(graph, member, layers, votes)
     kept = {part.id for part in found}
     keys = _key_code(graph, member, kept)
     parts = [replace(part, key=keys.get(part.id, ())) for part in found]
@@ -719,19 +834,37 @@ def _humane(label: str) -> str:
 
 
 def plain(facts: Facts, left: Iterable[str] | None = None) -> list[Component]:
-    """A part per module (the largest :data:`MAX_PLAIN`, or those in ``left``), named by its
-    folder: the grouping drawn without a model."""
+    """The grouping drawn without a model: the modules (or those in ``left``) in at most
+    :data:`MAX_PLAIN` parts, each the modules of one tier under one folder, the folder as deep
+    as that many allow (a part per module when they fit), named by it."""
     wanted = set(left) if left is not None else None
     parts = [p for p in facts.parts if wanted is None or p.id in wanted]
-    if wanted is None:
-        parts = parts[:MAX_PLAIN]
-    names: Counter[str] = Counter(_humane(p.label) for p in parts)
+
+    def under(module: str, depth: int) -> str:
+        return "/".join(module.split("/")[:depth]) or TOP
+
+    deepest = max((len(p.id.split("/")) for p in parts), default=0)
+    depth = deepest
+    while depth > 0 and len({(p.tier, under(p.id, depth)) for p in parts}) > MAX_PLAIN:
+        depth -= 1
+    held: dict[tuple[Role, str], list[Part]] = {}
+    data = [p.id for p in parts if p.tier == "data"]
+    common = posixpath.commonpath(data) if data else TOP
+    for part in parts:
+        # The data layer is one part (its tables are one schema), however many folders.
+        folder = (common or TOP) if part.tier == "data" else under(part.id, depth)
+        held.setdefault((part.tier, folder), []).append(part)
+    names: Counter[str] = Counter(_humane(folder) for _, folder in held)
+    ranked = sorted(held.items(), key=lambda item: -sum(p.size for p in item[1]))
     return [
         Component(
-            _humane(p.label) if names[_humane(p.label)] == 1 else p.label[:MAX_NAME],
-            p.tier, ROLE_ICON[p.tier], None, (p.id,),
+            "Data" if tier == "data" and folder == TOP
+            else _humane(folder) if names[_humane(folder)] == 1
+            else f"{TIER_NAMES[tier]} ({folder[-MAX_NAME // 2 :]})",
+            tier, ROLE_ICON[tier], None,
+            tuple(p.id for p in sorted(members, key=lambda p: (-p.size, p.id))),
         )
-        for p in parts
+        for (tier, folder), members in ranked
     ]  # fmt: skip
 
 
