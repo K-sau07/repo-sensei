@@ -109,7 +109,7 @@ def resolve(
     config = ProjectConfig.load(project.paths, read)
     exports = {path: fact.exports for path, fact in facts.items()}
     tables = ImportTables(ModuleResolver(project.paths, config), exports)
-    code = CodeResolver(project, tables)
+    code = CodeResolver(project, tables, {path: fact.code for path, fact in facts.items()})
     nodes: dict[str, GraphNode] = {}
     edges: list[GraphEdge] = []
     stats = ImportStats()

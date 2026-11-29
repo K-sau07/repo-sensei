@@ -186,12 +186,15 @@ class _Index:
                 self.inherits_into[b].append((a, edge))
             elif edge.type is EdgeType.MAPS_TO:
                 self.into[b].append((a, edge))  # only to find a table's model
-        # A callable's nested callables: the keys under its own ("f()." → "f().g().").
+        # A callable's nested callables: the keys under its own ("f()." → "f().g()."); a class
+        # component's are its methods (rendering it runs them: "List#" → "List#render().").
         keys = sorted(range(len(graph.nodes)), key=lambda i: graph.nodes[i].symbol_key)
         ordered = [graph.nodes[i].symbol_key for i in keys]
         self.nested: dict[int, list[int]] = {}
         for i, node in enumerate(graph.nodes):
-            if node.kind not in CALLABLE_KINDS or not node.symbol_key.endswith(")."):
+            if node.kind not in CALLABLE_KINDS or not node.symbol_key.endswith(
+                (").", "#") if node.kind == NodeKind.COMPONENT.value else ")."
+            ):
                 continue
             start = bisect.bisect_right(ordered, node.symbol_key)
             inner: list[int] = []

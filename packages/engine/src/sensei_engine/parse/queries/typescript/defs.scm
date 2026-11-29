@@ -35,6 +35,11 @@
 (abstract_method_signature
   name: (_) @name) @definition.method
 
+; A field holding a function (save = () => {...}): a method of its class.
+(public_field_definition
+  name: (_) @name
+  value: [(arrow_function) (function_expression) (generator_function)]) @definition.method
+
 (public_field_definition
   name: (_) @name) @definition.field
 
