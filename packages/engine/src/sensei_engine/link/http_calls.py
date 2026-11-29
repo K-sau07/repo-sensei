@@ -49,8 +49,10 @@ for 3.10.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import accumulate
 from posixpath import dirname
 
 from tree_sitter import Node
@@ -332,15 +334,21 @@ class _Scanner:
         self._bindings: list[tuple[int, int, str, str]] = []
         module = next((d for d in definitions if d.kind == "module"), None)
         self.module_key = module.symbol_key if module else f"{result.language} {result.path}/"
-        functions = [d for d in definitions if d.kind in _SCOPE_KINDS]
+        functions = sorted(
+            (d for d in definitions if d.kind in _SCOPE_KINDS), key=lambda d: d.start_line
+        )
         # A module's const is a scope too (``export const create = createAsyncThunk(...)``,
         # ``const Api = {...}``), not a function's local one; outer first on the same line, so
-        # the innermost wins.
+        # the innermost wins. A const is a function's when one starting at or before it ends at
+        # or after it: the furthest end of those starting by then says (one pass, not each
+        # const against each function).
+        starts = [f.start_line for f in functions]
+        reach = list(accumulate((f.end_line for f in functions), max))
         constants = [
             d
             for d in definitions
             if d.kind == "variable"
-            and not any(f.start_line <= d.start_line <= d.end_line <= f.end_line for f in functions)
+            and not ((at := bisect_right(starts, d.start_line)) and reach[at - 1] >= d.end_line)
         ]
         self._scopes = sorted(
             (d.start_line, -d.end_line, d.kind != "variable", d.symbol_key)

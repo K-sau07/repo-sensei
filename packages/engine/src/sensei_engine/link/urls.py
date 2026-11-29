@@ -46,7 +46,7 @@ URL is dynamic, its base is unknown, or no endpoint has it.
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
@@ -352,18 +352,19 @@ def _prefix_matches(
 
 
 def _unknown_base_matches(
-    trie: EndpointTrie, http: HttpCall
+    trie: EndpointTrie, http: HttpCall, firsts: Sequence[str]
 ) -> tuple[Normalized, list[Match], dict[str, str]] | None:
     """The endpoints a call whose base is worked out at run time means (``getApiUrl(url)``:
     ``/api`` or a server's own path, by its environment): any under a path endpoints start
     with, one of the call's own literals matched; each a candidate. Its own URL is read (no
-    base of the config's: that is a base the call may have, not the one it has)."""
+    base of the config's: that is a base the call may have, not the one it has). ``firsts``:
+    the paths endpoints start with, the most endpoints' first (``/api`` before ``/admin``)."""
     call = normalize(http.method, http.url, base=http.base)
     if not call.base_unknown or not call.segments:
         return None
     found: list[tuple[str, Match]] = []
     moved: Normalized | None = None
-    for first in sorted(trie.first_segments()):
+    for first in firsts:
         under = _moved(call, (first, *call.segments))
         for match in trie.match(under):
             if match.literals > 1:
@@ -396,6 +397,14 @@ def link_calls(
     prefixes = sorted(
         {shared_prefix(paths) for paths in by_server.values() if len(paths) > 1} - {()}
     )
+    starts = Counter(
+        segment
+        for paths in by_server.values()
+        for path in paths
+        for segment in [s for s in path.split("/") if s][:1]
+        if segment not in (PARAM, REST)
+    )
+    firsts = sorted(starts, key=lambda first: (-starts[first], first))
     edges: list[GraphEdge] = []
     report = LinkReport()
     for call in calls:
@@ -430,7 +439,7 @@ def link_calls(
             continue
         if not matches:
             moved = _prefix_matches(trie, call, prefixes, bases) or _unknown_base_matches(
-                trie, call
+                trie, call, firsts
             )
             if moved is None:
                 report.unmatched[call.key] = _reason(trie, normalized)
