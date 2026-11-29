@@ -108,7 +108,10 @@ function Loaded({ diagram }: { diagram: Diagram }) {
     setLine(null);
     parts.toggle(id);
   };
-  const verified = spec.edges.filter((e) => e.verified).length;
+  // The lines between parts (an architecture's modules' lines are counted in them).
+  const inner = new Set(spec.nodes.flatMap((n) => (n.parent ? [n.id] : [])));
+  const lines = spec.edges.filter((e) => !inner.has(e.from) && !inner.has(e.to));
+  const verified = lines.filter((e) => e.verified).length;
 
   // Drawing again can find nothing now, or be rate limited: said, not swallowed.
   const failed = (caught: unknown) => {
@@ -186,7 +189,7 @@ function Loaded({ diagram }: { diagram: Diagram }) {
             {verifiedPercent(diagram.verified_ratio)} statically verified
           </TooltipTrigger>
           <TooltipContent>
-            {verified} of {spec.edges.length} edges are in the code graph; the rest are inferred
+            {verified} of {lines.length} edges are in the code graph; the rest are inferred
             (dashed), each with why.
           </TooltipContent>
         </Tooltip>

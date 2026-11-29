@@ -18,9 +18,19 @@ import { Button } from "@/components/ui/button";
 import type { SpecEdge, SpecNode, SpecStep } from "@/lib/api/diagrams";
 import { repoPath } from "@/lib/routes";
 
-/** A line's index in the diagram's edges, by its ends (-1: none). */
-export function lineOf(edges: readonly SpecEdge[], from: string, to: string): number {
-  return edges.findIndex((edge) => edge.from === from && edge.to === to);
+/** A line's index in the diagram's edges, by its ends (-1: none); with a part open (6.7), the
+ * line of its modules standing for it (its ends in the step's parts). */
+export function lineOf(
+  edges: readonly SpecEdge[],
+  from: string,
+  to: string,
+  nodes: readonly SpecNode[] = [],
+): number {
+  const exact = edges.findIndex((edge) => edge.from === from && edge.to === to);
+  if (exact >= 0) return exact;
+  const parent = new Map(nodes.flatMap((n) => (n.parent ? [[n.id, n.parent] as const] : [])));
+  const top = (id: string) => parent.get(id) ?? id;
+  return edges.findIndex((edge) => top(edge.from) === from && top(edge.to) === to);
 }
 
 function nameOf(nodes: readonly SpecNode[], id: string): string {
@@ -54,7 +64,7 @@ export function HowItWorks({
       </h2>
       <ol className="flex min-h-0 flex-1 flex-col gap-1 overflow-auto p-2">
         {steps.map((step, i) => {
-          const line = lineOf(edges, step.from, step.to);
+          const line = lineOf(edges, step.from, step.to, nodes);
           const on = line >= 0 && line === picked;
           return (
             <li key={`${step.from}>${step.to}:${String(i)}`}>

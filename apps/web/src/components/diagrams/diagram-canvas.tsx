@@ -105,16 +105,28 @@ export function edgeStyle(edge: SpecEdge) {
 /** A graph laid out by ELK: each node's place (none until it is done). ``key`` says when the
  * input changed. */
 function useLaid(key: string, graph: () => ElkNode, on: boolean): ElkNode | null {
-  const [laid, setLaid] = useState<ElkNode | null>(null);
+  return useLaidFor(key, graph, on, null)?.laid ?? null;
+}
+
+/** The layout with what it was made from (``input``): until ELK is done with a new input, the
+ * last one's, drawn as it was laid out (an open part's lines on their own routes, never on
+ * another layout's). */
+function useLaidFor<T>(
+  key: string,
+  graph: () => ElkNode,
+  on: boolean,
+  input: T,
+): { laid: ElkNode; input: T } | null {
+  const [laid, setLaid] = useState<{ laid: ElkNode; input: T } | null>(null);
   useEffect(() => {
     if (!on) return;
     let live = true;
     void layout(graph()).then(
       (done) => {
-        if (live) setLaid(done);
+        if (live) setLaid({ laid: done, input });
       },
       () => {
-        if (live) setLaid({ id: "root", children: [] });
+        if (live) setLaid({ laid: { id: "root", children: [] }, input });
       },
     );
     return () => {
@@ -245,8 +257,11 @@ function useSystem(
       ]),
     [spec.nodes, edges],
   );
-  const laid = useLaid(key, () => systemGraph(spec, edges), on);
-  const placed = useMemo(() => (laid ? placedSystem(spec, laid) : null), [laid, spec]);
+  // The spec and lines drawn are the ones laid out (the last, until ELK is done with these).
+  const done = useLaidFor(key, () => systemGraph(spec, edges), on, { spec, edges });
+  const placed = useMemo(() => (done ? placedSystem(done.input.spec, done.laid) : null), [done]);
+  const shown = done?.input.spec ?? spec;
+  const drawn = done?.input.edges ?? edges;
   const nodes = useMemo((): Node[] => {
     if (!placed) return [];
     const left = placed.left - ROW_LABEL_WIDTH - ROW_LABEL_GAP;
@@ -262,7 +277,7 @@ function useSystem(
     // An open part holds its modules: drawn before them (React Flow places a node in its
     // parent), its size the one its modules made.
     const open = (node: SpecNode) => placed.sizes[node.id] !== undefined;
-    const parts = spec.nodes.filter((node) => !node.parent);
+    const parts = shown.nodes.filter((node) => !node.parent);
     const boxes: Node[] = parts.map((node): Node<SystemData> | Node<PartData> => {
       const position = placed.at[node.id] ?? { x: 0, y: 0 };
       const opens = openable?.get(node.id) ?? 0;
@@ -285,7 +300,7 @@ function useSystem(
         ...FIXED,
       };
     });
-    const inside: Node<SystemData>[] = spec.nodes.flatMap((node) =>
+    const inside: Node<SystemData>[] = shown.nodes.flatMap((node) =>
       node.parent
         ? [
             {
@@ -301,10 +316,10 @@ function useSystem(
         : [],
     );
     return [...labels, ...boxes, ...inside];
-  }, [placed, spec.nodes, added, openable, onToggle]);
+  }, [placed, shown.nodes, added, openable, onToggle]);
   const lines = useMemo(
     (): Edge[] =>
-      edges.map((edge, i) => ({
+      drawn.map((edge, i) => ({
         id: `e${String(i)}`,
         source: edge.from,
         target: edge.to,
@@ -318,7 +333,7 @@ function useSystem(
         markerEnd: { type: MarkerType.ArrowClosed, color: edge.verified ? VERIFIED : INFERRED },
         className: edge.verified ? "verified" : "inferred",
       })),
-    [edges, placed],
+    [drawn, placed],
   );
   return { placed: placed?.at ?? null, system: placed, nodes, lines };
 }

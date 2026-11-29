@@ -96,7 +96,10 @@ export function openedView(
   const top = (id: string): string => parent.get(id) ?? id;
   const inner = (edge: SpecEdge) => parent.has(edge.from) || parent.has(edge.to);
   // The pairs of parts the modules' lines stand for.
-  const covered = new Set(edges.filter(inner).map((e) => `${top(e.from)}\u0000${top(e.to)}`));
+  // (Those drawn: a part's line no shown module line stands for stays.)
+  const covered = new Set(
+    edges.filter((e) => inner(e) && wanted(e)).map((e) => `${top(e.from)}\u0000${top(e.to)}`),
+  );
   const lines = new Map<string, SpecEdge[]>();
   const add = (edge: SpecEdge) => {
     const key = `${edge.from}\u0000${edge.to}`;

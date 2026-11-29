@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { lineOf } from "@/components/diagrams/connection-panel";
 import type { Spec, SpecEdge, SpecNode } from "@/lib/api/diagrams";
 import { exportSystemSvg } from "@/lib/diagrams/export";
 
@@ -150,5 +151,25 @@ describe("an architecture opened part by part", () => {
     // Exported, a module is drawn inside its part.
     const svg = exportSystemSvg(spec, edges, placed);
     expect(svg).toContain(">module:api/routes<");
+  });
+
+  it("finds a walkthrough step's line through an open part", () => {
+    const { spec, edges } = openedView(SPEC, SPEC.edges, new Set(["part:api"]), false);
+    // The part's line is gone (its modules' stand for it): the step lands on one of those.
+    const at = lineOf(edges, "part:worker", "part:api", spec.nodes);
+    expect(edges[at]).toMatchObject({ from: "part:worker", to: "module:api/crud" });
+    expect(lineOf(edges, "part:worker", "part:web", spec.nodes)).toBe(-1);
+  });
+
+  it("keeps a part's line when only hidden module lines would stand for it", () => {
+    const spec: Spec = {
+      ...SPEC,
+      edges: [
+        line("part:worker", "part:api", { label: "3 calls" }),
+        line("part:worker", "module:api/crud", { relation: "depends", label: "imports" }),
+      ],
+    };
+    const { edges } = openedView(spec, spec.edges, new Set(["part:api"]), false);
+    expect(pairs(edges)).toEqual(["part:worker → part:api"]);
   });
 });
