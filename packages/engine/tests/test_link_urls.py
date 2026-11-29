@@ -282,6 +282,21 @@ def test_bases_from_vite_and_next_config() -> None:
     assert config_bases(configs) == ["/api", "/auth", "/backend"]
 
 
+def test_next_rewrites_inside_the_app_are_not_bases() -> None:
+    configs = {
+        "site/next.config.js": (
+            "module.exports = {\n"
+            "  async rewrites() { return [\n"
+            "    { source: '/old/:path*', destination: '/new/:path*' },\n"
+            "    { source: '/proxy/:path*', destination: 'https://books.example.com/:path*' },\n"
+            "  ] },\n"
+            "  async redirects() { return [{ source: '/home', destination: '/' }] },\n"
+            "}"
+        ),
+    }
+    assert config_bases(configs) == ["/proxy"]
+
+
 def _template(tmp_path: Path) -> tuple[Project, list[Route], CallGraph, list[str]]:
     """The template's project, static routes, frontend calls and config bases."""
     with tarfile.open(FIXTURE) as tar:
