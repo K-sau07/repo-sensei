@@ -52,6 +52,7 @@ const NodePanel = dynamic(() => import("./node-panel").then((m) => m.NodePanel),
   loading: () => <p className="p-3 text-xs text-fg-faint">Loading…</p>,
 });
 import { useCreateDiagram, useDiagram, useDiagramActions } from "./use-diagrams";
+import { useOpenParts } from "./use-open-parts";
 
 export function DiagramPage() {
   const { diagramId } = useParams<{ diagramId: string }>();
@@ -99,7 +100,14 @@ function Loaded({ diagram }: { diagram: Diagram }) {
   const { checked } = useStaleness(cited);
   const changed = cited.filter((c) => isStale(checked.get(`${c.sha.toLowerCase()}:${c.path}`)));
   const create = useCreateDiagram();
-  const edges = shownEdges(spec, hide);
+  // An architecture's parts open into their modules (6.7): the canvas and the panels show the
+  // same lines, numbered as drawn.
+  const parts = useOpenParts(spec, shownEdges(spec, hide));
+  const edges = parts.edges;
+  const toggle = (id: string) => {
+    setLine(null);
+    parts.toggle(id);
+  };
   const verified = spec.edges.filter((e) => e.verified).length;
 
   // Drawing again can find nothing now, or be rate limited: said, not swallowed.
@@ -247,7 +255,7 @@ function Loaded({ diagram }: { diagram: Diagram }) {
             />
           ) : (
             <DiagramCanvas
-              spec={spec}
+              spec={parts.spec}
               edges={edges}
               mermaid={diagram.mermaid}
               title={diagram.title}
@@ -257,6 +265,17 @@ function Loaded({ diagram }: { diagram: Diagram }) {
               onSelectEdge={setLine}
               added={diff?.added}
               view={view}
+              {...(parts.architecture
+                ? {
+                    openable: parts.openable,
+                    onToggle: toggle,
+                    every: parts.every,
+                    onEvery: (every: boolean) => {
+                      setLine(null);
+                      parts.setEvery(every);
+                    },
+                  }
+                : {})}
             />
           )}
         </div>
@@ -270,7 +289,7 @@ function Loaded({ diagram }: { diagram: Diagram }) {
               }}
               onExpand={(node) => void expand(node)}
               expanding={create.isPending}
-              spec={{ ...spec, edges }}
+              spec={{ ...parts.spec, edges }}
               onPickLine={(index) => {
                 setSelected(null);
                 setLine(index);
@@ -279,7 +298,7 @@ function Loaded({ diagram }: { diagram: Diagram }) {
           ) : line !== null && edges[line] && !showOutline && !spec.steps?.length ? (
             <ConnectionPanel
               edge={edges[line]}
-              nodes={spec.nodes}
+              nodes={parts.spec.nodes}
               sha={diagram.commit_sha}
               onClose={() => {
                 setLine(null);
@@ -290,7 +309,7 @@ function Loaded({ diagram }: { diagram: Diagram }) {
               <div className="max-h-[55%] min-h-0 overflow-auto">
                 <ConnectionPanel
                   edge={edges[line]}
-                  nodes={spec.nodes}
+                  nodes={parts.spec.nodes}
                   sha={diagram.commit_sha}
                   onClose={() => {
                     setLine(null);
@@ -300,7 +319,7 @@ function Loaded({ diagram }: { diagram: Diagram }) {
               <div className="min-h-0 flex-1 border-t border-line">
                 <HowItWorks
                   steps={spec.steps}
-                  nodes={spec.nodes}
+                  nodes={parts.spec.nodes}
                   edges={edges}
                   picked={line}
                   onPick={setLine}
@@ -310,15 +329,15 @@ function Loaded({ diagram }: { diagram: Diagram }) {
           ) : spec.steps?.length && !showOutline ? (
             <HowItWorks
               steps={spec.steps}
-              nodes={spec.nodes}
+              nodes={parts.spec.nodes}
               edges={edges}
               picked={line}
               onPick={setLine}
             />
           ) : showOutline ? (
-            <Outline steps={outline({ ...spec, edges })} />
+            <Outline steps={outline({ ...parts.spec, edges })} />
           ) : (
-            <Outline steps={outline({ ...spec, edges })} compact kind={diagram.kind} />
+            <Outline steps={outline({ ...parts.spec, edges })} compact kind={diagram.kind} />
           )}
         </div>
       </div>

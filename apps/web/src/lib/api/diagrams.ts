@@ -62,6 +62,8 @@ export interface SpecNode {
   note?: string;
   icon?: string;
   size?: number;
+  /** An architecture's module: the part it is drawn in when that part is open (6.7). */
+  parent?: string;
 }
 
 /** One of the code's own edges behind an architecture's line: what calls what, and where. */
@@ -84,6 +86,8 @@ export interface SpecEdge {
   /** An architecture's line: how many of the code's edges it stands for, and some of them. */
   count?: number;
   samples?: SpecSample[];
+  /** What an architecture's line is (6.7): requests, messages, calls, stores, uses, depends. */
+  relation?: string;
 }
 
 /** A step of an architecture's walkthrough: one of its lines, said as what happens. */
