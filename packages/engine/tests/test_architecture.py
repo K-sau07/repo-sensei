@@ -126,7 +126,7 @@ def test_without_a_model_a_part_per_module_and_the_lines_between(graph: GraphSna
     lines = {(by_id[e.src].label, by_id[e.dst].label, e.label) for e in rest}
     assert ("Pages", "API", "HTTP requests") in lines
     assert ("API", "App", "2 calls") in lines
-    assert ("App", "PostgreSQL", "1 reads and writes") in lines  # the one database: the tables'
+    assert ("App", "PostgreSQL", "stores its table") in lines  # it holds the table: one line
     assert ("Pages", "Stripe", "imports") in lines
     assert DiagramSpec.from_json(spec.as_json()) == spec
 

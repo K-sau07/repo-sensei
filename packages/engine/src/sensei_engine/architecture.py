@@ -326,6 +326,7 @@ class Facts:
     lines: list[Line]
     outside: list[Outside]
     data_users: Counter[str] = field(default_factory=Counter[str])  # module → its table edges
+    tables: Counter[str] = field(default_factory=Counter[str])  # module → the tables it holds
 
 
 def _known(ecosystem: str, imported: str) -> Known | None:
@@ -691,7 +692,12 @@ def facts_of(graph: GraphSnapshot, roots: Grouping) -> Facts:
         module = member[a]
         if graph.nodes[b].kind in tables and module in kept:
             data_users[module] += 1
-    return Facts(parts, _lines(graph, member, kept), _outside(graph, kept, cut), data_users)
+    held = Counter(
+        module
+        for node, module in zip(graph.nodes, member, strict=True)
+        if node.kind == NodeKind.TABLE.value and module in kept
+    )
+    return Facts(parts, _lines(graph, member, kept), _outside(graph, kept, cut), data_users, held)
 
 
 # ---------------------------------------------------------------- the model's grouping
@@ -995,8 +1001,9 @@ def _outside_parts(
     facts: Facts, owner: Mapping[str, str], *, inner: bool = False
 ) -> tuple[list[SpecNode], list[SpecEdge]]:
     """The outside systems the components import, and the database their tables are in: the
-    one the code has a driver for, else one by that name. ``inner``: only an open part's
-    modules' lines to them."""
+    one the code has a driver for, else one by that name. Where a part holds the tables (its
+    schema), the code's reads and writes are drawn to it, and it alone to the database: the
+    same access is never drawn twice. ``inner``: only an open part's modules' lines to them."""
     databases = [o for o in facts.outside if o.kind == "database"]
     tables_in = databases[0].id if len(databases) == 1 else None
     shown = list(facts.outside)
@@ -1005,13 +1012,26 @@ def _outside_parts(
         shown.append(Outside(tables_in, "Database", "database", {}))
     nodes: list[SpecNode] = []
     edges: list[SpecEdge] = []
+    holders = _by_part(facts.tables, owner)
     for outside in shown:
         users = _by_part(outside.users, owner)
         reads = _by_part(facts.data_users, owner) if outside.id == tables_in else Counter[str]()
-        if not users and not reads:
+        kept = holders if outside.id == tables_in else Counter[str]()
+        if kept:
+            reads = Counter[str]()
+        if not users and not reads and not kept:
             continue
         nodes.append(SpecNode(outside.id, outside.name, "outside", outside.kind, None, 0, 0))
-        for part in sorted(set(users) | set(reads)):
+        for part, count in sorted(kept.items()):
+            if inner and not _is_inner(part):
+                continue
+            said = f"stores its {count} tables" if count > 1 else "stores its table"
+            edges.append(
+                SpecEdge(
+                    part, outside.id, "maps_to", said, True, 1.0, "graph", None, relation="stores"
+                )
+            )
+        for part in sorted((set(users) | set(reads)) - set(kept)):  # a holder's line is said
             if inner and not _is_inner(part):
                 continue
             if reads[part]:
