@@ -27,6 +27,7 @@ CONFIG_PATTERNS = (
     "application*.properties",  # Spring Boot's: the servlet's context path (3.19)
     "application*.yml",
     "application*.yaml",
+    "next.config.*",  # a Next.js app's: its basePath (3.27) and the rewrites that proxy (3.10)
 )
 
 

@@ -68,6 +68,9 @@ _PARAM_RE = re.compile(
 )
 _ENV_RE = re.compile(r"^\{env:[^}]+\}$")
 _INLINE_PARAM_RE = re.compile(r"\$\{[^}]*\}|\{[^{}]*\}")  # inside a segment: "v{}" / "item-${id}"
+_NEXT_PROXY_RE = re.compile(
+    r"""source\s*:\s*['"](/[^'":*]*)[^'"]*['"]\s*,\s*destination\s*:\s*['"`](?:https?:)?//"""
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,7 +478,9 @@ def _reason(trie: EndpointTrie, call: Normalized) -> str:
 
 def config_bases(configs: Mapping[str, str]) -> list[str]:
     """Base paths a frontend's config forwards: the keys of a Vite ``server.proxy``
-    (``'/api': ...``) and Next.js rewrites' sources (``source: '/api/:path*'``), as prefixes."""
+    (``'/api': ...``) and the sources of Next.js rewrites to another server (``source:
+    '/api/:path*', destination: 'http://...'``), as prefixes. A rewrite to a path of the app
+    itself, a redirect's or a header's source forwards nothing."""
     found: list[str] = []
     for path, text in configs.items():
         name = path.rsplit("/", 1)[-1]
@@ -484,7 +489,7 @@ def config_bases(configs: Mapping[str, str]) -> list[str]:
             keys = re.findall(r"""['"](/[^'"]*)['"]\s*:""", block[1] if block else "")
             found += keys
         elif name.startswith("next.config"):
-            found += re.findall(r"""source\s*:\s*['"](/[^'":*]*)""", text)
+            found += _NEXT_PROXY_RE.findall(text)
     cleaned = {
         "/" + "/".join(s for s in base.split("/") if s and not s.startswith(":")) for base in found
     }
