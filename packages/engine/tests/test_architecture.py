@@ -17,16 +17,18 @@ from sensei_engine.architecture import (
     Facts,
     Line,
     Part,
+    _cut,  # pyright: ignore[reportPrivateUsage]
     check,
     draw,
     facts_of,
+    modules_of,
     plain,
     spec_of,
     whole_app,
 )
 from sensei_engine.architecture import Draft as ArchitectureDraft
 from sensei_engine.deps import grouping
-from sensei_engine.diagrams import DiagramSpec
+from sensei_engine.diagrams import DiagramSpec, mermaid
 from sensei_engine.graph.snapshot import Edge, GraphSnapshot, Node
 from sensei_testing.anthropic import FakeAnthropic, message
 
@@ -275,3 +277,93 @@ def test_tooling_is_left_out_of_an_app_that_has_more(facts: Facts) -> None:
     assert "Web app" in labels
     # Nothing but tooling: it is drawn.
     assert "Javadoc scripts" in {n.label for n in spec_of(facts, [docs], "t", None).nodes}
+
+
+def test_each_line_says_what_it_is_and_an_unsure_request_is_drawn_inferred(
+    graph: GraphSnapshot,
+) -> None:
+    """A whiteboard's lines: the page requests the API, the API calls the app's code, the app
+    stores in PostgreSQL, the page uses Stripe. A request matched to its endpoint by part of its
+    URL (0.3) is still drawn, as inferred, saying why."""
+    unsure = Edge(EdgeType.TARGETS, 0.3, Provenance.URL_LITERAL, "frontend/src/pages/Items.tsx", 9)
+    edges = [
+        (a, b, unsure if e.type is EdgeType.TARGETS else e)
+        for a, b, i in graph.graph.weighted_edge_list()
+        for e in [graph.edges[i]]
+    ]
+    graph = GraphSnapshot(graph.nodes, edges)
+    spec = whole_app(graph, grouping(FILES, FRAMEWORKS), "t")
+    label = {n.id: n.label for n in spec.nodes}
+    said = {(label[e.src], label[e.dst]): (e.relation, e.verified, e.inferred) for e in spec.edges}
+    assert said[("Pages", "API")] == (
+        "requests", False, "the requests' URLs match these endpoints only in part",
+    )  # fmt: skip
+    assert said[("API", "App")] == ("calls", True, None)
+    assert said[("App", "PostgreSQL")] == ("stores", True, None)
+    assert said[("Pages", "Stripe")] == ("uses", True, None)
+
+
+def test_a_line_that_requests_and_imports_is_a_request_and_shows_the_request_first() -> None:
+    line = Line("web", "api", Counter(), 0.0)
+    line.add(Edge(EdgeType.IMPORTS, 0.9, Provenance.IMPORT_RESOLVED, "a.ts", 1), ("a", "types"))
+    line.add(Edge(EdgeType.IMPORTS, 0.9, Provenance.IMPORT_RESOLVED, "a.ts", 2), ("a", "types"))
+    line.add(Edge(EdgeType.TARGETS, 0.9, Provenance.URL_LITERAL, "a.ts", 7), ("GET /x", "read"))
+    assert (line.relation, line.said()) == ("requests", "HTTP requests")
+    assert [(x.src, x.dst, x.line) for x in line.samples()] == [
+        ("GET /x", "read", 7), ("a", "types", 1),
+    ]  # fmt: skip
+
+
+def _module_graph(folders: list[str]) -> GraphSnapshot:
+    nodes = [
+        Node(f"py {folder}/m.py/f{i}", NodeKind.FUNCTION.value, f"f{i}", f"f{i}",
+             f"{folder}/m.py", 1, 5, "python", "service")
+        for folder in folders
+        for i in range(2 if folder.endswith("big") else 1)
+    ]  # fmt: skip
+    return GraphSnapshot(nodes, [])
+
+
+def test_the_folders_are_cut_so_no_code_is_left_off() -> None:
+    """More folders than parts: the largest are opened first, the rest drawn in the folder
+    holding them, and every line of code is in one part."""
+    folders = ["app/big", "app/core/a", "app/core/b", "app/core/c", "app/web/x", "app/web/y"]
+    graph = _module_graph(folders)
+    member = modules_of(graph, grouping(["app/pyproject.toml"], []))
+    cut = _cut(graph, member, limit=3)
+    assert cut.folders == {"app/big", "app/core", "app/web"}
+    assert all(cut.of(folder) is not None for folder in member)
+    assert _cut(graph, member).folders == set(folders)  # room for every one
+
+
+def test_a_part_of_several_modules_opens_into_them() -> None:
+    """Opened, a part shows its modules and the lines between them and out; closed, the spec
+    is as before (its Mermaid too)."""
+    nodes = [
+        _node("py api/routes/items.py/create", "api/routes/items.py"),
+        _node("py api/crud/items.py/save", "api/crud/items.py"),
+        _node("py worker/jobs.py/run", "worker/jobs.py"),
+    ]
+    at = {n.symbol_key: i for i, n in enumerate(nodes)}
+    edges = [
+        ("py api/routes/items.py/create", "py api/crud/items.py/save"),
+        ("py worker/jobs.py/run", "py api/crud/items.py/save"),
+    ]
+    graph = GraphSnapshot(nodes, [(at[a], at[b], _edge()) for a, b in edges])
+    facts = facts_of(graph, grouping(["pyproject.toml"], []))
+    api = Component("API", "api", "server", None, ("api/routes", "api/crud"))
+    worker = Component("Worker", "worker", "workflow", None, ("worker",))
+    spec = spec_of(facts, [api, worker], "t", None)
+    inner = {n.id: n for n in spec.nodes if n.parent is not None}
+    assert {(n.label, n.parent, n.note) for n in inner.values()} == {
+        ("Routes", "part:api", "api/routes"), ("Crud", "part:api", "api/crud"),
+    }  # fmt: skip
+    lines = {(e.src, e.dst) for e in spec.edges}
+    assert ("part:worker", "part:api") in lines  # closed
+    assert ("module:api/routes", "module:api/crud") in lines  # inside the part, opened
+    assert ("part:worker", "module:api/crud") in lines  # into it, opened
+    top = spec.top()
+    assert not any(n.parent for n in top.nodes)
+    assert all(not e.src.startswith("module:") for e in top.edges)
+    assert "Routes" not in mermaid(spec)
+    assert DiagramSpec.from_json(spec.as_json()) == spec

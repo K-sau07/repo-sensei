@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import resources
 from typing import Any, Literal, cast
 
@@ -244,10 +244,14 @@ class SpecNode:
     note: str | None = None
     icon: str | None = None
     size: int = 0
+    # An architecture's module: the part it is drawn in when the part is opened.
+    parent: str | None = None
 
     def as_json(self) -> dict[str, Any]:
         extra: dict[str, Any] = {
-            k: v for k, v in (("note", self.note), ("icon", self.icon)) if v is not None
+            k: v
+            for k, v in (("note", self.note), ("icon", self.icon), ("parent", self.parent))
+            if v is not None
         }
         if self.size:
             extra["size"] = self.size
@@ -292,6 +296,8 @@ class SpecEdge:
     # An architecture's line: how many of the code's edges it stands for, and some of them.
     count: int = 0
     samples: tuple[Sample, ...] = ()
+    # What the line is, as a whiteboard draws it (see :data:`RELATIONS`).
+    relation: str | None = None
 
     def as_json(self) -> dict[str, Any]:
         found: dict[str, Any] = {
@@ -308,6 +314,8 @@ class SpecEdge:
             found["count"] = self.count
         if self.samples:
             found["samples"] = [sample.as_json() for sample in self.samples]
+        if self.relation:
+            found["relation"] = self.relation
         return found
 
 
@@ -332,12 +340,24 @@ class DiagramSpec:
     summary: str | None = None  # what the system does, in a sentence (an architecture's)
     steps: list[Step] = field(default_factory=list[Step])  # how it works, line by line
 
+    def top(self) -> DiagramSpec:
+        """The spec with its parts closed: no module drawn in one, nor a line of one."""
+        inner = {n.id for n in self.nodes if n.parent is not None}
+        if not inner:
+            return self
+        return replace(
+            self,
+            nodes=[n for n in self.nodes if n.id not in inner],
+            edges=[e for e in self.edges if e.src not in inner and e.dst not in inner],
+        )
+
     @property
     def verified_ratio(self) -> float:
-        """The share of its edges the graph proves (1 with none to prove)."""
-        if not self.edges:
+        """The share of its edges the graph proves (1 with none to prove), its parts closed."""
+        edges = self.top().edges
+        if not edges:
             return 1.0
-        return sum(1 for e in self.edges if e.verified) / len(self.edges)
+        return sum(1 for e in edges if e.verified) / len(edges)
 
     def as_json(self) -> dict[str, Any]:
         found: dict[str, Any] = {
@@ -365,7 +385,7 @@ class DiagramSpec:
                     str(raw.get("kind", "")), _text(cited.get("path")),
                     int(cited.get("start_line") or 0), int(cited.get("end_line") or 0),
                     members, int(raw.get("more_members") or 0), _text(raw.get("note")),
-                    _text(raw.get("icon")), int(raw.get("size") or 0),
+                    _text(raw.get("icon")), int(raw.get("size") or 0), _text(raw.get("parent")),
                 )
             )  # fmt: skip
         edges: list[SpecEdge] = []
@@ -385,6 +405,7 @@ class DiagramSpec:
                         )
                         for x in _items(raw.get("samples"))
                     ),
+                    _text(raw.get("relation")),
                 )
             )  # fmt: skip
         steps = [
@@ -761,6 +782,7 @@ def mermaid(spec: DiagramSpec, *, link: Callable[[SpecNode], str | None] | None 
     """The spec as Mermaid: a sequence diagram, an ER diagram (a schema's), or a flowchart (an
     architecture one grouped by layer); inferred edges dashed, each node linked to its code when
     ``link`` gives a URL."""
+    spec = spec.top()  # an architecture's parts closed
     ids = {node.id: f"n{i + 1}" for i, node in enumerate(spec.nodes)}
     urls = {node.id: url for node in spec.nodes if link and (url := link(node))}
     if spec.kind == "sequence":
