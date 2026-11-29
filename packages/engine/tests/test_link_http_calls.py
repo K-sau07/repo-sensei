@@ -524,3 +524,33 @@ def test_a_hook_handing_out_request_functions_is_followed_to_where_they_are_call
         "/api/shelves/{}/books": "useApi().",
         "/api/users/{}": "getUser().",
     }
+
+
+def test_a_url_through_a_helper_not_worked_out_has_an_unknown_base() -> None:
+    """``getApiUrl(url)`` picks its base by the environment (nothing to evaluate here): the
+    request keeps the URL handed in, after a base not known, not as if it had none."""
+    graph = _graph(
+        {
+            "web/src/url.ts": textwrap.dedent(
+                """
+                export function getApiUrl(url: string, options: any = {}) {
+                  const { apiUrl = process.env.apiUrl || "" } = options
+                  return apiUrl ? join(apiUrl, url) : join("/api", url)
+                }
+                """
+            ),
+            "web/src/useApi.ts": textwrap.dedent(
+                """
+                import { getApiUrl } from "./url"
+                export function useApi() {
+                  return { get: (url: string) => fetch(getApiUrl(url)) }
+                }
+                export function useBook(id: string) {
+                  const { get } = useApi()
+                  return get(`/books/${id}`)
+                }
+                """
+            ),
+        }
+    )
+    assert {(c.method, c.url) for c in graph.calls} == {("GET", "{}/books/{}")}

@@ -396,3 +396,40 @@ def test_a_malformed_url_in_the_source_is_read_as_far_as_it_goes() -> None:
     assert normalize("GET", "http://[::1").path == "/"
     calls = [_call("http_client_call GET http://[::1/x a.ts:1", "GET", "http://[::1/x")]
     assert link_calls(calls, []).edges == []
+
+
+def test_a_call_whose_base_is_worked_out_at_run_time_may_be_under_any_route_prefix() -> None:
+    """``getApiUrl(url)`` puts ``/api`` or a server's path before the URL by its environment:
+    the call is matched under each path endpoints start with, each match a candidate (inferred,
+    saying why); one matching as it is needs none."""
+    endpoints = [
+        Endpoint("api_endpoint GET /api/books/{}", "GET", "/api/books/{}"),
+        Endpoint("api_endpoint GET /compat/books/{}", "GET", "/compat/books/{}"),
+        Endpoint("api_endpoint GET /health", "GET", "/health"),
+    ]
+    calls = [
+        _call("c1", "GET", "{}/books/{}"),
+        _call("c2", "GET", "{}/health"),
+        _call("c3", "GET", "{}/nowhere"),
+    ]
+    linked = link_calls(calls, endpoints)
+    found = {(e.src, e.dst): e for e in linked.edges}
+    assert set(found) == {
+        ("c1", "api_endpoint GET /api/books/{}"),
+        ("c1", "api_endpoint GET /compat/books/{}"),
+        ("c2", "api_endpoint GET /health"),
+    }
+    under = found[("c1", "api_endpoint GET /api/books/{}")]
+    assert under.confidence == pytest.approx(0.15)
+    assert under.attrs["prefix_added"] == "/api, /compat"
+    assert "worked out at run time" in under.attrs["reason"]
+    assert "prefix_added" not in found[("c2", "api_endpoint GET /health")].attrs
+    assert "c3" in linked.report.unmatched
+
+
+def test_a_call_whose_base_is_worked_out_at_run_time_ignores_the_configs_bases() -> None:
+    """A config's base (a rewrite's ``/script.js``) is one a call may have: one whose base is
+    unknown is still matched by its own path."""
+    endpoints = [Endpoint("api_endpoint GET /api/teams/{}/users", "GET", "/api/teams/{}/users")]
+    linked = link_calls([_call("c", "GET", "{}/teams/{}/users")], endpoints, bases=["/script.js"])
+    assert [e.dst for e in linked.edges] == ["api_endpoint GET /api/teams/{}/users"]

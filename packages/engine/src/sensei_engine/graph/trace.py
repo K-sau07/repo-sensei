@@ -808,21 +808,19 @@ def trace_feature(
 
 def _from_path(index: _Index, path: Sequence[int], here: int, there: int) -> bool:
     """Whether a step to a request may be taken: a request made through wrappers hangs on the
-    one making its address (``useApi``) but is the call site's (``get(`/books/${id}`)`` in
-    ``useBook``, which uses ``useApi``), so where code reaching ``here`` holds the call site,
-    the request is taken only on a way through that code."""
+    one making its address (``useApi``) but is its call site's (``get(`/books/${id}`)`` in
+    ``useBook``), so past the entry it is taken only on a way through code holding that call
+    site (from ``BookPage`` through ``useBook``, not through ``ShelfPage``'s hook)."""
     nodes = index.graph.nodes
     node = nodes[there]
-    if node.kind != NodeKind.HTTP_CLIENT_CALL or node.path is None:
+    if node.kind != NodeKind.HTTP_CLIENT_CALL or node.path is None or len(path) <= 1:
         return True
 
     def holds(i: int) -> bool:
         n = nodes[i]
         return n.path == node.path and n.start_line <= node.start_line <= n.end_line
 
-    if holds(here) or any(holds(i) for i in path):
-        return True
-    return not any(holds(i) for i, _ in index.into[here])
+    return any(holds(i) for i in path)
 
 
 def _wanted(entries: Sequence[Node], feature: str | None, searched: str | None) -> _Feature:

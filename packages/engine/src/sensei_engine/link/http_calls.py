@@ -140,13 +140,15 @@ def _mark_text(expr: Expr | None) -> str:
 
 
 def _through_helpers(url: str, f: FileCalls) -> str:
-    """``url`` with each ``{helper:N}`` handed a parameter as that parameter's mark."""
+    """``url`` with each ``{helper:N}`` handed a parameter as that parameter's mark, after a
+    base not worked out (``getApiUrl(url)`` may put ``/api`` or a server's path before it,
+    by its environment): the URL's base is unknown."""
 
     def one(found: re.Match[str]) -> str:
         for arg in f.helper_calls[int(found[1])].args:
             mark = _MARK_RE.search(_mark_text(arg))
             if mark is not None:
-                return mark[0]
+                return HOLE + mark[0]
         return found[0]
 
     return _HELPER_RE.sub(one, url)

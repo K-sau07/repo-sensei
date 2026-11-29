@@ -35,7 +35,8 @@ the most literal win (``/users/me`` over ``/users/{}``); several left are ambigu
   strip), dropped. Only for a call to a relative URL, a local host or an environment's, and
   only when one of the call's own literals still matches: :data:`PREFIX_CONFIDENCE` (0.3), /k
   for ``k``, and the edge says what was moved and why (``attrs.prefix_added`` or
-  ``prefix_dropped``, ``attrs.reason``).
+  ``prefix_dropped``, ``attrs.reason``); or, for a call whose base is worked out at run
+  time (:func:`_unknown_base_matches`), under any path endpoints start with, each a candidate.
 
 A call that matches nothing gets a reason for the trace's "gap" (the report's, and on its node:
 :func:`with_reasons` sets ``attrs.unmatched_reason``): the path exists under another method, the
@@ -350,6 +351,31 @@ def _prefix_matches(
     return None
 
 
+def _unknown_base_matches(
+    trie: EndpointTrie, http: HttpCall
+) -> tuple[Normalized, list[Match], dict[str, str]] | None:
+    """The endpoints a call whose base is worked out at run time means (``getApiUrl(url)``:
+    ``/api`` or a server's own path, by its environment): any under a path endpoints start
+    with, one of the call's own literals matched; each a candidate. Its own URL is read (no
+    base of the config's: that is a base the call may have, not the one it has)."""
+    call = normalize(http.method, http.url, base=http.base)
+    if not call.base_unknown or not call.segments:
+        return None
+    found: list[tuple[str, Match]] = []
+    moved: Normalized | None = None
+    for first in sorted(trie.first_segments()):
+        under = _moved(call, (first, *call.segments))
+        for match in trie.match(under):
+            if match.literals > 1:
+                found.append((first, match))
+                moved = moved or under
+    if moved is None:
+        return None
+    added = ", ".join(sorted({f"/{first}" for first, _ in found}))
+    reason = f"the call's base URL is worked out at run time; matched under {added}"
+    return moved, [match for _, match in found], {"prefix_added": added, "reason": reason}
+
+
 def link_calls(
     calls: Iterable[HttpCall], endpoints: Iterable[Endpoint], *, bases: Sequence[str] = ()
 ) -> Linked:
@@ -403,7 +429,9 @@ def link_calls(
             report.unmatched[call.key] = "the URL is built at run time (no literal to match)"
             continue
         if not matches:
-            moved = _prefix_matches(trie, call, prefixes, bases)
+            moved = _prefix_matches(trie, call, prefixes, bases) or _unknown_base_matches(
+                trie, call
+            )
             if moved is None:
                 report.unmatched[call.key] = _reason(trie, normalized)
                 continue

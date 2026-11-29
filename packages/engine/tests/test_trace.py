@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import tarfile
 from collections.abc import Sequence
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from typing import cast
@@ -783,6 +784,7 @@ def test_the_verb_asked_for_picks_the_request_of_its_method() -> None:
     ``update invoice`` the PATCH's; a page's name says no verb (``InvoiceView`` is a view)."""
     page = _node("ts view.tsx/InvoiceView().", NodeKind.COMPONENT, path="view.tsx", lane_="ui")
     upsert = _node("ts hooks.ts/useUpsertInvoice().", NodeKind.HOOK, path="hooks.ts", lane_="ui")
+    upsert = replace(upsert, end_line=12)  # both requests are made in it
     post_call, patch_call = _request("POST", "/invoices", 4), _request("PATCH", "/invoices/{}", 9)
     create, change = _endpoint("POST", "/api/invoices"), _endpoint("PATCH", "/api/invoices/{id}")
     create_invoice, change_invoice = _handler("create_invoice"), _handler("change_invoice")
