@@ -253,6 +253,11 @@ class FileCalls:
     helpers: dict[str, Helper] = field(default_factory=dict[str, Helper])  # URL helpers
     helper_calls: list[HelperCall] = field(default_factory=list[HelperCall])  # {helper:N}'s
     default: str | None = None  # the name ``export default`` exports, when it names one
+    # What it exports from other files (a barrel's ``export * from "./x"``: name None; ``export
+    # { a as b } from "./y"``: ("./y", "b", "a")).
+    reexports: list[tuple[str, str | None, str | None]] = field(
+        default_factory=list[tuple[str, str | None, str | None]]
+    )
     server: bool = False
 
     @property
@@ -264,6 +269,7 @@ class FileCalls:
             or self.instances
             or self.wrappers
             or self.helpers
+            or self.reexports  # a barrel: what it re-exports is looked up through it
         )
 
 
@@ -435,6 +441,7 @@ class _Scanner:
             self.import_statement(node)
             return
         if node.type == "export_statement":
+            self.reexport(node)
             inner = node.child_by_field_name("declaration")
             if inner is not None:
                 self.top_level(inner)
@@ -454,6 +461,20 @@ class _Scanner:
             for declarator in node.named_children:
                 if declarator.type == "variable_declarator":
                     self.declarator(declarator)
+
+    def reexport(self, node: Node) -> None:
+        """``export * from "./x"``, ``export { a as b } from "./y"``: names from another file."""
+        source = node.child_by_field_name("source")
+        module = _string(source) if source is not None else None
+        if not module:
+            return
+        if any(c.type == "*" for c in node.children):
+            self.out.reexports.append((module, None, None))
+        clause = next((c for c in node.named_children if c.type == "export_clause"), None)
+        for spec in clause.named_children if clause is not None else ():
+            name, alias = spec.child_by_field_name("name"), spec.child_by_field_name("alias")
+            if spec.type == "export_specifier" and name is not None:
+                self.out.reexports.append((module, _text(alias or name), _text(name)))
 
     def import_statement(self, node: Node) -> None:
         source = node.child_by_field_name("source")
@@ -1279,6 +1300,17 @@ def scan_calls(
 # ---------------------------------------------------------------- joining the files
 
 
+MAX_REEXPORTS = 4  # barrels followed, one through another
+
+
+def _defines(f: FileCalls, name: str) -> bool:
+    """Whether a file defines what a request may be made through as ``name``."""
+    held = (f.wrappers, f.helpers, f.constants, f.objects, f.instances)
+    return any(name in names for names in held) or any(
+        key.startswith(f"{name}.") for key in f.wrappers
+    )
+
+
 class _Joiner:
     def __init__(self, project: Project, files: Mapping[str, FileCalls]) -> None:
         self.project = project
@@ -1299,20 +1331,41 @@ class _Joiner:
         return found.path if found.kind is ResolutionKind.FILE else None
 
     def imported(self, path: str, name: str, depth: int = 0) -> tuple[FileCalls, str] | None:
-        """The file and name an imported ``name`` comes from (re-exports aren't followed)."""
+        """The file and name an imported ``name`` comes from, through the files re-exporting
+        it (a barrel's ``export * from "./useUpdateQuery"``)."""
         f = self.files.get(path)
-        if f is None or depth > 3:
+        if f is None or depth > MAX_REEXPORTS:
             return None
         source = f.imports.get(name)
         if source is None:
             return None
         target = self.module(path, source[0])
         other = self.files.get(target) if target else None
-        if other is None:
+        if other is None or target is None:
             return None
         if source[1] == "default" and other.default is not None:
             return other, other.default  # the name its file exports as the default
-        return other, source[1]
+        if source[1] == "*" or _defines(other, source[1]) or not other.reexports:
+            return other, source[1]
+        return self.reexported(target, source[1]) or (other, source[1])
+
+    def reexported(self, path: str, name: str, depth: int = 0) -> tuple[FileCalls, str] | None:
+        """The file defining ``name`` that ``path`` exports, itself or re-exported."""
+        f = self.files.get(path)
+        if f is None or depth > MAX_REEXPORTS:
+            return None
+        if _defines(f, name):
+            return f, name
+        for source, exported, original in f.reexports:
+            if exported is not None and exported != name:
+                continue
+            target = self.module(path, source)
+            found = (
+                self.reexported(target, original or name, depth + 1) if target is not None else None
+            )
+            if found is not None:
+                return found
+        return None
 
     def resolve(self, path: str, url: str | None, depth: int = 0) -> str | None:
         """``url`` with its ``{helper:N}`` parts evaluated (:mod:`~sensei_engine.link.

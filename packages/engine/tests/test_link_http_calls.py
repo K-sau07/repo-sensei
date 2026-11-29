@@ -554,3 +554,33 @@ def test_a_url_through_a_helper_not_worked_out_has_an_unknown_base() -> None:
         }
     )
     assert {(c.method, c.url) for c in graph.calls} == {("GET", "{}/books/{}")}
+
+
+def test_a_wrapper_imported_through_a_barrel_is_followed() -> None:
+    """``import { useUpdate } from "../hooks"``, its index ``export * from "./useBook"`` (or
+    ``export { useBook as useUpdate }``): the wrapper is the one the barrel re-exports."""
+    files = dict(HOOK_CLIENT)
+    files["web/src/hooks/index.ts"] = """
+        export * from "./useApi"
+        export { useUpdate as useSave } from "./useBook"
+        export * from "./useBook"
+    """
+    files["web/src/components/BookForm.tsx"] = """
+        import { useUpdate } from "../hooks"
+        export function BookForm() {
+          const { mutateAsync } = useUpdate("/books")
+          return null
+        }
+    """
+    files["web/src/components/ShelfForm.tsx"] = """
+        import { useSave } from "@/hooks"
+        export function ShelfForm() {
+          const { mutateAsync } = useSave("/shelves")
+          return null
+        }
+    """
+    files["web/tsconfig.json"] = '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}'
+    graph = _graph({p: textwrap.dedent(t).lstrip() for p, t in files.items()})
+    found = {(c.method, c.url, c.evidence_path) for c in graph.calls}
+    assert ("POST", "/api/books", "web/src/components/BookForm.tsx") in found
+    assert ("POST", "/api/shelves", "web/src/components/ShelfForm.tsx") in found
