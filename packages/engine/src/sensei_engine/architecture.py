@@ -316,6 +316,7 @@ class Outside:
     name: str
     kind: str
     users: Mapping[str, int]  # module → its imports of it
+    note: str | None = None  # the systems a gathered box stands for
 
 
 @dataclass(slots=True)
@@ -374,11 +375,11 @@ def modules_of(graph: GraphSnapshot, roots: Grouping) -> list[str | None]:
     return member
 
 
-# Code that is not the app: tests, and the tooling around it (scripts, Docker files, docs,
-# examples, fixtures). It is not drawn.
+# Code that is not the running app: tests, and the tooling around it (scripts, Docker files,
+# docs, examples, fixtures, the migrations run at deploy). It is not drawn.
 NOT_THE_APP = re.compile(
     r"(^|/)(scripts?|tools?|tooling|bin|docker|\.github|\.circleci|docs?|examples?|"
-    r"benchmarks?|fixtures?|mocks?|__mocks__|stories|storybook)/"
+    r"benchmarks?|fixtures?|mocks?|__mocks__|stories|storybook|alembic|migrations?)/"
 )
 
 
@@ -839,35 +840,86 @@ def _humane(label: str) -> str:
     return " ".join(said)[:MAX_NAME]
 
 
+# Folders holding several projects side by side (a monorepo's apps/web and apps/admin).
+CONTAINERS = frozenset({"apps", "packages", "services", "libs", "modules", "projects"})
+
+
+def _project(module: str) -> str:
+    """The project folder a module is in: its top folder (``frontend``, ``backend``, ``src``),
+    or a monorepo's app (``apps/web``)."""
+    if module == TOP:
+        return TOP
+    parts = module.split("/")
+    return "/".join(parts[:2]) if parts[0] in CONTAINERS and len(parts) > 1 else parts[0]
+
+
+def _folded(
+    facts: Facts, held: dict[tuple[Role, str], list[Part]]
+) -> dict[tuple[Role, str], list[Part]]:
+    """``held`` with a tier's lesser parts that reach nothing (no line to another part, no
+    system outside used, no table) in its largest part, as modules of it: drawn alone they
+    would float, their code joined to nothing."""
+    group = {p.id: key for key, members in held.items() for p in members}
+    joined = {group[m] for line in facts.lines for m in (line.src, line.dst) if m in group} & {
+        key
+        for line in facts.lines
+        if line.src in group and line.dst in group and group[line.src] != group[line.dst]
+        for key in (group[line.src], group[line.dst])
+    }
+    used = {m for o in facts.outside for m in o.users} | set(facts.data_users) | set(facts.tables)
+    joined |= {group[m] for m in used if m in group}
+    size = {key: sum(p.size for p in members) for key, members in held.items()}
+    out: dict[tuple[Role, str], list[Part]] = {}
+    for tier in dict.fromkeys(key[0] for key in held):
+        keys = sorted((k for k in held if k[0] == tier), key=lambda k: (-size[k], k[1]))
+        main = keys[0]
+        out[main] = list(held[main])
+        for key in keys[1:]:
+            if key in joined:
+                out[key] = list(held[key])
+            else:
+                out[main] += held[key]
+    return out
+
+
 def plain(facts: Facts, left: Iterable[str] | None = None) -> list[Component]:
-    """The grouping drawn without a model: the modules (or those in ``left``) in at most
-    :data:`MAX_PLAIN` parts, each the modules of one tier under one folder, the folder as deep
-    as that many allow (a part per module when they fit), named by it."""
+    """The grouping drawn without a model, as a whiteboard has it: a part per tier of each
+    project (a repository's ``frontend`` and ``backend``, or all of ``src``), the data layer one
+    part, each opening into its modules. A tier's largest part is named for it ("Web app",
+    "API"), another by its project's folder ("Packages"). More than :data:`MAX_PLAIN`: a part
+    per tier."""
     wanted = set(left) if left is not None else None
     parts = [p for p in facts.parts if wanted is None or p.id in wanted]
 
-    def under(module: str, depth: int) -> str:
-        return "/".join(module.split("/")[:depth]) or TOP
+    def grouped(by_project: bool) -> dict[tuple[Role, str], list[Part]]:
+        held: dict[tuple[Role, str], list[Part]] = {}
+        for part in parts:
+            folder = _project(part.id) if by_project and part.tier != "data" else TOP
+            held.setdefault((part.tier, folder), []).append(part)
+        return held
 
-    deepest = max((len(p.id.split("/")) for p in parts), default=0)
-    depth = deepest
-    while depth > 0 and len({(p.tier, under(p.id, depth)) for p in parts}) > MAX_PLAIN:
-        depth -= 1
-    held: dict[tuple[Role, str], list[Part]] = {}
-    data = [p.id for p in parts if p.tier == "data"]
-    common = posixpath.commonpath(data) if data else TOP
-    for part in parts:
-        # The data layer is one part (its tables are one schema), however many folders.
-        folder = (common or TOP) if part.tier == "data" else under(part.id, depth)
-        held.setdefault((part.tier, folder), []).append(part)
-    names: Counter[str] = Counter(_humane(folder) for _, folder in held)
+    held = grouped(by_project=True)
+    if len(held) > MAX_PLAIN:
+        held = grouped(by_project=False)
+    held = _folded(facts, held)
+    size = {key: sum(p.size for p in members) for key, members in held.items()}
+    # A tier's largest part is named for the tier; another, by its folder ("Packages").
+    main = {
+        tier: max((k for k in held if k[0] == tier), key=lambda k: (size[k], k[1]))
+        for tier, _ in held
+    }
+    names: Counter[str] = Counter(_humane(key[1]) for key in held if main[key[0]] != key)
+
+    def named(tier: Role, folder: str) -> str:
+        if main[tier] == (tier, folder):
+            return TIER_NAMES[tier]
+        said = _humane(folder)
+        return said if names[said] == 1 else f"{said} {TIER_NAMES[tier].lower()}"[:MAX_NAME]
+
     ranked = sorted(held.items(), key=lambda item: -sum(p.size for p in item[1]))
     return [
         Component(
-            "Data" if tier == "data" and folder == TOP
-            else _humane(folder) if names[_humane(folder)] == 1
-            else f"{TIER_NAMES[tier]} ({folder[-MAX_NAME // 2 :]})",
-            tier, ROLE_ICON[tier], None,
+            named(tier, folder), tier, ROLE_ICON[tier], None,
             tuple(p.id for p in sorted(members, key=lambda p: (-p.size, p.id))),
         )
         for (tier, folder), members in ranked
@@ -1013,6 +1065,7 @@ def _outside_parts(
     nodes: list[SpecNode] = []
     edges: list[SpecEdge] = []
     holders = _by_part(facts.tables, owner)
+    shown = _gathered(shown, tables_in)
     for outside in shown:
         users = _by_part(outside.users, owner)
         reads = _by_part(facts.data_users, owner) if outside.id == tables_in else Counter[str]()
@@ -1021,7 +1074,11 @@ def _outside_parts(
             reads = Counter[str]()
         if not users and not reads and not kept:
             continue
-        nodes.append(SpecNode(outside.id, outside.name, "outside", outside.kind, None, 0, 0))
+        nodes.append(
+            SpecNode(
+                outside.id, outside.name, "outside", outside.kind, None, 0, 0, note=outside.note
+            )
+        )
         for part, count in sorted(kept.items()):
             if inner and not _is_inner(part):
                 continue
@@ -1045,6 +1102,31 @@ def _outside_parts(
     return nodes, edges
 
 
+MIN_GATHERED = 3  # outside systems of a kind drawn as one box ("4 databases")
+
+
+def _gathered(shown: Sequence[Outside], tables_in: str | None) -> list[Outside]:
+    """``shown`` with :data:`MIN_GATHERED` or more of a kind as one (a query tool's drivers:
+    PostgreSQL, SQLite, MongoDB, MySQL as "4 databases", each named under it); the database
+    holding the app's tables stays its own."""
+    kinds = Counter(o.kind for o in shown if o.id != tables_in)
+    out: list[Outside] = []
+    gathered: dict[str, list[Outside]] = {}
+    for outside in shown:
+        if outside.id != tables_in and kinds[outside.kind] >= MIN_GATHERED:
+            gathered.setdefault(outside.kind, []).append(outside)
+        else:
+            out.append(outside)
+    for kind, held in gathered.items():
+        users: Counter[str] = Counter()
+        for outside in held:
+            users.update(outside.users)
+        names = ", ".join(o.name for o in held)
+        said = f"{len(held)} {kind}s" if not kind.endswith("s") else f"{len(held)} {kind}"
+        out.append(Outside(f"outside:{_slug(kind)}-all", said, kind, dict(users), names))
+    return out
+
+
 def _entries(nodes: Sequence[SpecNode], edges: Sequence[SpecEdge], layer: str) -> list[str]:
     """The parts of a tier nothing else in it reaches (its pages, not the components they
     render); the largest when every one is reached (a cycle)."""
@@ -1060,9 +1142,12 @@ def _entries(nodes: Sequence[SpecNode], edges: Sequence[SpecEdge], layer: str) -
 def _people(
     nodes: Sequence[SpecNode], edges: Sequence[SpecEdge]
 ) -> tuple[SpecNode | None, list[SpecEdge]]:
-    """Who uses the system, above it: people its frontend's entries (an inferred line, saying
-    why), or clients its API with none."""
+    """Who uses the system, above it: people its frontend's entries, those requesting the API
+    when some do (an inferred line, saying why), or clients its API with none."""
     fronts = _entries(nodes, edges, "frontend")
+    # Of several, the apps that call the API (not an email template package or a docs site).
+    calling = [f for f in fronts if any(e.src == f and e.relation == "requests" for e in edges)]
+    fronts = calling or fronts
     targets = fronts or _entries(nodes, edges, "api")
     if not targets:
         return None, []
