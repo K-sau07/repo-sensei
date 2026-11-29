@@ -488,6 +488,30 @@ def test_a_handler_reading_its_table_beats_a_detour_for_another_layer() -> None:
     assert paths[1].hops[-1].node.symbol_key == audit_table.symbol_key
 
 
+def test_of_two_as_sure_ways_a_request_changing_data_ends_at_its_write() -> None:
+    """A ``POST`` handler that looks a role up and saves a user, each as surely: the path is
+    the one that writes (3.31); a ``GET`` handler shaped the same keeps the order the rest
+    gives (the read, by name), a read being no worse an end for it."""
+    for method, wanted in (("POST", "table b_users"), ("GET", "table a_roles")):
+        endpoint = _endpoint(method, "/accounts")
+        handler = _handler("accounts")
+        lookup = _node("py api.py/a_lookup().", NodeKind.FUNCTION, path="api.py", lane_="svc")
+        save = _node("py api.py/b_save().", NodeKind.FUNCTION, path="api.py", lane_="svc")
+        roles, users = _table("a_roles"), _table("b_users")
+        graph = _graph(
+            [endpoint, handler, lookup, save, roles, users],
+            [
+                (endpoint.symbol_key, handler.symbol_key, _edge(EdgeType.HANDLED_BY, 1.0)),
+                (handler.symbol_key, lookup.symbol_key, _edge(EdgeType.CALLS, line=2)),
+                (handler.symbol_key, save.symbol_key, _edge(EdgeType.CALLS, line=3)),
+                (lookup.symbol_key, roles.symbol_key, _edge(EdgeType.READS, line=5)),
+                (save.symbol_key, users.symbol_key, _edge(EdgeType.WRITES, line=8)),
+            ],
+        )
+        best = trace_feature(graph, endpoint.symbol_key).paths[0]
+        assert best.hops[-1].node.symbol_key == wanted, method
+
+
 def test_a_function_is_as_near_the_table_as_its_nested_functions() -> None:
     """The way on through a hook whose callback reaches the table is tried before surer ones
     that lead nowhere, though only the callback has the edge: more of those than the fan-out

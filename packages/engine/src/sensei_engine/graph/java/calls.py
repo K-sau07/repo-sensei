@@ -21,6 +21,9 @@ name on the receiver's type and its supertypes (:meth:`CallResolver.methods`):
   with ``OrderRepository extends JpaRepository<Order, Long>``): the library's method, an
   external (``external_symbol java:org.springframework.data.jpa.repository.JpaRepository.save``),
   the receiver's type on the edge (``attrs.receiver``, the in-repository type's key) for 3.20;
+  when that type is an interface (the framework implements it), a second edge, as sure, goes
+  to the interface (``attrs.method`` the method, ``attrs.inherited`` the library type): what
+  the interface stands for, its entity's table, is reached through it (3.26);
   a library type's method (``List.add``, ``ResponseEntity.ok``): its external, as sure as the
   receiver's type; an enum's and a record's own (``Status.valueOf``): ``java.lang.Enum``'s
   and ``java.lang.Record``'s;
@@ -34,11 +37,21 @@ name on the receiver's type and its supertypes (:meth:`CallResolver.methods`):
   overrides are one: the topmost), ``name_ambiguous`` (0.2/k) to each of k ≤ 5, else none. A
   name the JDK's common types have (``get``, ``stream``, ``toString``, ...) is never guessed,
   nor anything on a literal, an array, a library call's result or a type we can't name
-  (counted apart: ``dead``).
+  (counted apart: ``dead``);
+- a **framework calling the repository's code back** (3.26): Spring Security's
+  ``AuthenticationManager.authenticate`` (``ProviderManager``'s) runs the application's
+  ``AuthenticationProvider`` bean, else, through its ``DaoAuthenticationProvider``, its
+  ``UserDetailsService`` bean's ``loadUserByUsername`` (a reactive one's ``findByUsername``):
+  an edge from the call to that method of each bean of the type (:data:`CALLBACKS`),
+  ``receiver_heuristic`` for the one bean (or the ``@Primary`` one), split among several (a
+  bean made by a ``@Bean`` method or a library isn't seen, as in :mod:`.di`). The few library
+  methods that hand over the manager (``AuthenticationManagerBuilder.getObject()``) say what
+  they return (:data:`LIBRARY_RETURNS`), so a chain gets to it.
 
 **Overloads** are picked by argument count (varargs taking any more), then by what the
-arguments surely are (a literal's type, ``new T()``, a cast, a variable's declared type) against
-the parameters' types. When several still fit, there is an edge to each, its confidence split
+arguments surely are (a literal's type, ``new T()``, a cast, a variable's declared type, the
+declared return type of a call given as one: ``f(repo.findOne(id))``) against the parameters'
+types. When several still fit, there is an edge to each, its confidence split
 among them (the tier's divided by their number, ``attrs.overloads`` their number).
 
 Every edge goes from the innermost definition around the call (its method or constructor, a
@@ -55,7 +68,7 @@ from typing import Any, Literal
 
 from sensei_core.models import EdgeType, Provenance
 from sensei_engine.graph.confidence import confidence_of
-from sensei_engine.graph.java.di import names
+from sensei_engine.graph.java.di import Beans, bean_classes, names
 from sensei_engine.graph.java.facts import Call, JavaFacts, Method, Variable
 from sensei_engine.graph.java.imports import (
     PRIMITIVES,
@@ -142,6 +155,32 @@ WELL_KNOWN_STATIC: Mapping[str, frozenset[str]] = {
     }),
 }  # fmt: skip
 
+_SECURITY = "org.springframework.security."
+_MANAGER = f"{_SECURITY}authentication.AuthenticationManager"
+_BUILDER = f"{_SECURITY}config.annotation.authentication.builders.AuthenticationManagerBuilder"
+_AUTHENTICATE = (
+    (f"{_SECURITY}authentication.AuthenticationProvider", "authenticate"),
+    (f"{_SECURITY}core.userdetails.UserDetailsService", "loadUserByUsername"),
+)
+# A library method the framework answers with the application's beans: in tiers, the first
+# with beans of its type wins (an AuthenticationProvider of the application's replaces the
+# provider that asks its UserDetailsService), each tier a type and the method of it called.
+CALLBACKS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    f"{_MANAGER}.authenticate": _AUTHENTICATE,
+    f"{_SECURITY}authentication.ProviderManager.authenticate": _AUTHENTICATE,
+    f"{_SECURITY}authentication.ReactiveAuthenticationManager.authenticate": (
+        (f"{_SECURITY}core.userdetails.ReactiveUserDetailsService", "findByUsername"),
+    ),
+}
+# What a few library methods return, where a chain goes on to a CALLBACKS method.
+LIBRARY_RETURNS: Mapping[str, str] = {
+    f"{_BUILDER}.getObject": _MANAGER,
+    f"{_BUILDER}.getOrBuild": _MANAGER,
+    f"{_BUILDER}.build": _MANAGER,
+    f"{_SECURITY}config.annotation.authentication.configuration.AuthenticationConfiguration"
+    ".getAuthenticationManager": _MANAGER,
+}
+
 ValueKind = Literal["instance", "type", "unknown", "dead"]
 
 
@@ -194,6 +233,10 @@ class CallStats:
     by_provenance: Counter[str] = field(default_factory=Counter[str])  # edges
 
 
+# An argument's type: as written, and the file and type it is written in (where it means it).
+_Told = tuple[str, str, str | None]
+
+
 @dataclass(frozen=True, slots=True)
 class _Member:
     declared: Declared
@@ -223,6 +266,7 @@ class CallResolver:
                         self._by_name.setdefault(method.name, []).append(member)
         self._memo: dict[tuple[str, int], Resolution] = {}
         self._resolving: set[tuple[str, int]] = set()
+        self._beans: Beans | None = None
         self.stats = CallStats()
 
     # ------------------------------------------------------------------ calls
@@ -299,10 +343,52 @@ class CallResolver:
         how = Provenance.RECEIVER_HEURISTIC if receiver.level else Provenance.IMPORT_RESOLVED
         ref = receiver.ref
         if ref.external:
-            return Resolution(
-                (_hit(external_key(f"{ref.fqn}.{call.name}"), how),), DEAD, "external"
-            )
+            method = f"{ref.fqn}.{call.name}"
+            returned = LIBRARY_RETURNS.get(method)
+            result = Value("instance", external(returned), receiver.level + 1) if returned else DEAD
+            hits = (_hit(external_key(method), how), *self._callbacks(method))
+            return Resolution(hits, result, "external")
         return self._members(path, call, ref, how, receiver.level, skip_own=receiver.super_of)
+
+    @property
+    def beans(self) -> Beans:
+        if self._beans is None:
+            self._beans = bean_classes(self.index)
+        return self._beans
+
+    def _callbacks(self, method: str) -> tuple[Hit, ...]:
+        """The application's methods a library method has the framework call
+        (:data:`CALLBACKS`): of the first tier with beans (``@Primary`` among several, as Spring
+        picks; a test's left out), each bean's method of the name, the nearest in its
+        hierarchy."""
+        for interface, name in CALLBACKS.get(method, ()):
+            beans = [
+                b
+                for b in self.beans.of_type.get(external_key(interface), ())
+                if not _is_test(b.path)
+            ]
+            primary = [b for b in beans if "Primary" in names(b.type.annotations)]
+            beans = primary if len(primary) == 1 else beans
+            found = [m for b in beans if (m := self._declared(b, name)) is not None]
+            if not found or len(found) > MAX_CANDIDATES:
+                continue
+            how = Provenance.RECEIVER_HEURISTIC
+            confidence = confidence_of(how) / len(found)
+            attrs: dict[str, Any] = {"framework": method, "implements": interface}
+            if len(found) > 1:
+                attrs["implementations"] = len(found)
+            return tuple(Hit(key, how, confidence, attrs=attrs) for key in found)
+        return ()
+
+    def _declared(self, bean: Declared, name: str) -> str | None:
+        """The key of the instance method ``name`` a bean has: its own, else the nearest of its
+        supertypes' in the repository."""
+        for current in self.index.hierarchy(bean.ref()):
+            declared = None if current.external else self.index.by_key.get(current.key)
+            for method in declared.type.methods if declared is not None else ():
+                if method.name == name and not method.constructor and not method.static:
+                    return method.key
+        return None
 
     def _members(
         self,
@@ -339,8 +425,22 @@ class CallResolver:
                 confidence_of(how),
                 attrs={"receiver": ref.key},
             )
-            return Resolution((hit,), DEAD, "external")
+            return Resolution((hit, *self._inherited(ref, library, call, how)), DEAD, "external")
         return Resolution((), DEAD, "unresolved")
+
+    def _inherited(
+        self, ref: TypeRef, library: TypeRef, call: Call, how: Provenance
+    ) -> tuple[Hit, ...]:
+        """A call of a method an interface of the repository's inherits from a library: an
+        edge to the interface as well, as sure as its type. What runs is the framework's
+        implementation of it (a Spring Data repository's, a MyBatis mapper's), made for that
+        interface: what the interface stands for (its entity's table, 3.20) is reached through
+        it. A class's inherited method is the library's own code: only the external."""
+        declared = None if ref.external else self.index.by_key.get(ref.key)
+        if declared is None or declared.type.kind != "interface":
+            return ()
+        attrs = {"method": call.name, "inherited": library.fqn}
+        return (Hit(ref.key, how, confidence_of(how), attrs=attrs),)
 
     def _implicit(self, path: str, call: Call) -> Resolution:
         """``m()``: the class and its supertypes, the classes around it, static imports, then
@@ -358,13 +458,17 @@ class CallResolver:
         if imported is not None:
             return imported
         if library is not None:
+            how = Provenance.IMPORT_RESOLVED
             hit = Hit(
                 external_key(f"{library.fqn}.{call.name}"),
-                Provenance.IMPORT_RESOLVED,
-                confidence_of(Provenance.IMPORT_RESOLVED),
+                how,
+                confidence_of(how),
                 attrs={"receiver": call.owner},
             )
-            return Resolution((hit,), DEAD, "external")
+            own = self.index.by_key.get(call.owner or "")
+            mine = own is not None and library in self.index.hierarchy(own.ref())
+            inherited = self._inherited(own.ref(), library, call, how) if own and mine else ()
+            return Resolution((hit, *inherited), DEAD, "external")
         return Resolution((), DEAD, "unresolved")
 
     def _static_import(self, path: str, call: Call) -> Resolution | None:
@@ -480,24 +584,51 @@ class CallResolver:
             told = self._argument_type(path, call, argument)
             if told is None:
                 continue
-            fit = self._fit(path, call, told, member, wanted)
+            fit = self._fit(told, member, wanted)
             if fit is None:
                 return None
             score += fit
         return score
 
-    def _argument_type(self, path: str, call: Call, argument: str) -> str | None:
+    def _argument_type(self, path: str, call: Call, argument: str) -> _Told | None:
+        """An argument's type as written, and where (its file and type) the name means it."""
         if argument.startswith("="):
-            return argument[1:]
+            return argument[1:], path, call.owner
         if argument.startswith("$"):
             variable = self._variable(path, call, argument[1:])
-            return variable.type if variable is not None else None
+            if variable is None or variable.type is None:
+                return None
+            return variable.type, path, call.owner
+        if argument.startswith("#") and argument[1:].isdigit():
+            return self._call_type(path, int(argument[1:]))
         return None
 
-    def _fit(self, path: str, call: Call, told: str, member: _Member, wanted: str) -> int | None:
+    def _call_type(self, path: str, position: int) -> _Told | None:
+        """What a call given as an argument returns: the declared return type of the methods it
+        resolves to (one type among them; not a type variable), named where they are."""
+        resolution = self.resolve(path, position)
+        if resolution.status != "resolved":
+            return None
+        found = [self._callables.get(hit.key) for hit in resolution.hits]
+        members = [m for m in found if m is not None and not m.method.constructor]
+        returns = {m.method.returns for m in members}
+        if not members or len(members) != len(found) or len(returns) != 1:
+            return None
+        member = members[0]
+        written = member.method.returns
+        if not written or base_name(written) in member.method.type_parameters:
+            return None
+        if self.index.is_type_variable(
+            member.declared.path, member.declared.type.key, base_name(written), member.method.key
+        ):
+            return None
+        return written, member.declared.path, member.declared.type.key
+
+    def _fit(self, told: _Told, member: _Member, wanted: str) -> int | None:
         """2: the same type; 1: a wider one (Object, a supertype, a wider number); 0: can't
         tell; None: surely not."""
-        simple = _simple_fit(told, wanted)
+        written, path, owner = told
+        simple = _simple_fit(written, wanted)
         if simple != _BY_TYPES:
             return simple
         want = base_name(wanted)
@@ -505,7 +636,7 @@ class CallResolver:
             member.declared.path, member.declared.type.key, want, member.method.key
         ):
             return 1
-        mine = self.index.resolve(path, call.owner, told)
+        mine = self.index.resolve(path, owner, written)
         theirs = self.index.resolve(member.declared.path, member.declared.type.key, wanted)
         if mine is None or theirs is None or mine.external or theirs.external:
             return 0
@@ -778,6 +909,11 @@ def _hit(key: str, how: Provenance, **attrs: Any) -> Hit:
 
 def _external(fqn: str) -> Resolution:
     return Resolution((_hit(external_key(fqn), Provenance.IMPORT_RESOLVED),), DEAD, "external")
+
+
+def _is_test(path: str | None) -> bool:
+    """A test's source (Maven's and Gradle's ``src/test/``): never what the application runs."""
+    return "/src/test/" in f"/{path or ''}"
 
 
 def _split(found: list[_Member], how: Provenance) -> tuple[Hit, ...]:

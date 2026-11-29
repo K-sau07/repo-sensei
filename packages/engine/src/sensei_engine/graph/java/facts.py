@@ -724,12 +724,15 @@ def _named_receiver(node: Node) -> Receiver:
     return Receiver("name", chain) if chain else Receiver("other")
 
 
-def _argument(node: Node) -> str:
+def _argument(node: Node, calls: dict[tuple[int, int], int]) -> str:
     """What an argument looks like, for picking an overload: ``=<type>`` a type it surely has
     (a literal's, ``new T()``, a cast), ``$<name>`` a name whose type its declaration tells,
-    ``""`` unknown."""
+    ``#<call>`` what a call returns (the call's number in the file), ``""`` unknown."""
     while node.type == "parenthesized_expression" and node.named_children:
         node = node.named_children[0]
+    if node.type == "method_invocation":
+        number = calls.get((node.start_byte, node.end_byte), -1)
+        return f"#{number}" if number >= 0 else ""
     literal = _LITERALS.get(node.type)
     if literal is not None:
         suffix = _text(node)[-1:].lower()
@@ -750,9 +753,9 @@ def _static_looking(receiver: Receiver) -> bool:
     return first[:1].isupper() and not first.isupper()
 
 
-def _arguments(node: Node | None) -> tuple[str, ...]:
+def _arguments(node: Node | None, calls: dict[tuple[int, int], int]) -> tuple[str, ...]:
     return tuple(
-        _argument(a)
+        _argument(a, calls)
         for a in (node.named_children if node is not None else ())
         if a.type not in ("line_comment", "block_comment")
     )
@@ -811,7 +814,7 @@ def _calls(ordered: list[_CallMatch], walker: _Walker) -> list[Call]:
                 kind,
                 name,
                 receiver,
-                None if kind.startswith("reference") else _arguments(roles["arguments"]),
+                None if kind.startswith("reference") else _arguments(roles["arguments"], index),
                 walker.keys.around(node),
                 callable_key,
                 owner,

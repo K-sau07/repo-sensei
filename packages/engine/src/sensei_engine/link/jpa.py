@@ -47,8 +47,10 @@ the repository's types, as the graph stage's Java resolver does, and its
   count|exists…By`` read, ``delete|remove…By`` write) or a method it redeclares (``save``,
   ``findAll``: :data:`INHERITED_WRITES`, :data:`INHERITED_READS`);
 - a **call of a method a repository inherits** from the library (``userRepository.save(u)``:
-  the Java resolver's edge goes to the library's method, its ``attrs.receiver`` the repository)
-  reads or writes the table from the calling function;
+  the Java resolver's edges go to the library's method, its ``attrs.receiver`` the repository,
+  and to the repository) is the repository reading or writing its table: the edge goes from
+  the repository, at the call (its file and line, ``attrs.called`` the caller), so the caller
+  reaches the table through the repository as through a method it declares;
 - an ``EntityManager``'s (or ``Session``'s) ``persist/merge/remove`` write the entity its
   argument is, ``find/getReference`` read the class literal's, ``createQuery`` reads (or writes)
   what its JPQL names and ``createNativeQuery`` what its SQL does; a ``JdbcTemplate``'s SQL is
@@ -61,8 +63,9 @@ Table`` and ``field -MAPS_TO-> Column`` (``contract``), ``repository -MAPS_TO-> 
 ``READS``/``WRITES`` edges to tables (``attrs.model``, ``attrs.via``) from repository methods
 and the code that calls the library's. How sure: a declared ``@Query`` naming the entity or a
 declared table is certain (``contract``); a derived or redeclared method of a typed repository
-``import_resolved``; an inherited call resolved through its receiver's type and an
-``EntityManager`` call's argument by its variable ``receiver_heuristic``; SQL naming a table
+and an inherited one called on it ``import_resolved`` (the call's own edge says how sure its
+receiver's type is); an ``EntityManager`` call's argument by its variable
+``receiver_heuristic``; SQL naming a table
 nothing declares ``name_unique`` (as orm.py). Tables the migrations create are checked against
 the entities' (``attrs.in_migrations``, :attr:`JpaReport.mismatches`), as orm.py checks
 Alembic's.
@@ -1384,22 +1387,27 @@ class _Linker:
                     self.argument_call(file.path, call, argument)
 
     def inherited_call(self, path: str, position: int, call: Call) -> None:
+        """A call of a method a repository inherits (``books.save(b)``): the Java resolver's
+        edges go to the library's method and to the repository (its type, 3.26), and the
+        repository reads or writes its entity's table, at that call (its evidence is the call's
+        line, so a trace on from the call takes the access it is: ``findAll`` a read, ``save`` a
+        write; ``attrs.called`` who calls)."""
         resolution = self.resolver.resolve(path, position)
         for hit in resolution.hits:
             receiver = hit.attrs.get("receiver")
             entity = self.repositories.get(receiver) if isinstance(receiver, str) else None
-            if entity is None or not hit.key.startswith("external_symbol "):
+            if entity is None or receiver is None or not hit.key.startswith("external_symbol "):
                 continue
             self.access(
-                call.source,
+                receiver,
                 f"table {entity.table.lower()}",
                 write=call.name in INHERITED_WRITES,
-                how=Provenance.RECEIVER_HEURISTIC,
+                how=Provenance.IMPORT_RESOLVED,
                 path=path,
                 line=call.line,
                 via=f"repository.{call.name}",
                 model=entity.model,
-                repository=receiver,
+                called=call.source,
             )
             self.report.inherited += 1
             return
