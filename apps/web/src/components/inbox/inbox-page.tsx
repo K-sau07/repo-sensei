@@ -317,7 +317,8 @@ function Row({
           </button>
         )}
         {item.body && <p className="text-xs text-fg-muted">{item.body}</p>}
-        <div className="flex items-center gap-2 text-xs text-fg-faint">
+        {/* Above the row's link (stretched over the row): its exact time is reached by Tab. */}
+        <div className="relative z-10 flex items-center gap-2 self-start text-xs text-fg-faint">
           {item.risk && <RiskBadge risk={item.risk} />}
           <RelativeTime date={item.created_at} />
         </div>
