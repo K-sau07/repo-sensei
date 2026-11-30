@@ -32,7 +32,7 @@ import {
   type NodeTypes,
 } from "@xyflow/react";
 import type { ElkNode } from "elkjs/lib/elk-api";
-import { ArrowDown, ArrowRight, Download, Maximize, Minus, Plus } from "lucide-react";
+import { ArrowDown, ArrowRight, Download, Maximize, Minus, Network, Plus } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -63,9 +63,11 @@ import { placedSystem, systemGraph } from "@/lib/diagrams/system-layout";
 
 import { BlueprintNode, laneOf, type BlueprintData } from "./blueprint-node";
 import {
+  PartNode,
   RowLabelNode,
   SystemNode,
   TableNode,
+  type PartData,
   type RowLabelData,
   type SystemData,
   type TableData,
@@ -79,6 +81,7 @@ const EDGE_TYPES: EdgeTypes = { route: RouteEdge };
 const NODE_TYPES: NodeTypes = {
   blueprint: BlueprintNode,
   system: SystemNode,
+  part: PartNode,
   row: RowLabelNode,
   table: TableNode,
 };
@@ -90,25 +93,40 @@ const ROW_LABEL_WIDTH = 120;
 const ROW_LABEL_GAP = 48;
 const MINIMAP_FROM = 12; // nodes
 
+/** A line's stroke: solid where the graph proves it, dashed amber where inferred; a request
+ * (the frontend calling the API) the strongest, a dependency the faintest. */
 export function edgeStyle(edge: SpecEdge) {
+  const width = edge.relation === "requests" ? 2.25 : edge.relation === "depends" ? 1 : 1.5;
   return edge.verified
-    ? { stroke: VERIFIED, strokeWidth: 1.5 }
-    : { stroke: INFERRED, strokeWidth: 1.5, strokeDasharray: "6 4" };
+    ? { stroke: VERIFIED, strokeWidth: width }
+    : { stroke: INFERRED, strokeWidth: width, strokeDasharray: "6 4" };
 }
 
 /** A graph laid out by ELK: each node's place (none until it is done). ``key`` says when the
  * input changed. */
 function useLaid(key: string, graph: () => ElkNode, on: boolean): ElkNode | null {
-  const [laid, setLaid] = useState<ElkNode | null>(null);
+  return useLaidFor(key, graph, on, null)?.laid ?? null;
+}
+
+/** The layout with what it was made from (``input``): until ELK is done with a new input, the
+ * last one's, drawn as it was laid out (an open part's lines on their own routes, never on
+ * another layout's). */
+function useLaidFor<T>(
+  key: string,
+  graph: () => ElkNode,
+  on: boolean,
+  input: T,
+): { laid: ElkNode; input: T } | null {
+  const [laid, setLaid] = useState<{ laid: ElkNode; input: T } | null>(null);
   useEffect(() => {
     if (!on) return;
     let live = true;
     void layout(graph()).then(
       (done) => {
-        if (live) setLaid(done);
+        if (live) setLaid({ laid: done, input });
       },
       () => {
-        if (live) setLaid({ id: "root", children: [] });
+        if (live) setLaid({ laid: { id: "root", children: [] }, input });
       },
     );
     return () => {
@@ -142,6 +160,12 @@ interface CanvasProps {
   view?: DiagramKind | undefined;
   /** Which way a flowchart is laid out first (top to bottom unless said). */
   initialDirection?: FlowDirection;
+  /** An architecture's parts that open (into how many modules), and opening or closing one. */
+  openable?: ReadonlyMap<string, number> | undefined;
+  onToggle?: ((id: string) => void) | undefined;
+  /** Every dependency drawn (imports, references), or only the whiteboard's lines. */
+  every?: boolean | undefined;
+  onEvery?: ((every: boolean) => void) | undefined;
 }
 
 export function DiagramCanvas(props: CanvasProps) {
@@ -222,14 +246,22 @@ function useSystem(
   edges: readonly SpecEdge[],
   on: boolean,
   added?: ReadonlySet<string>,
+  openable?: ReadonlyMap<string, number>,
+  onToggle?: (id: string) => void,
 ) {
   const key = useMemo(
     () =>
-      JSON.stringify([spec.nodes.map((n) => [n.id, n.layer]), edges.map((e) => [e.from, e.to])]),
+      JSON.stringify([
+        spec.nodes.map((n) => [n.id, n.layer, n.parent]),
+        edges.map((e) => [e.from, e.to]),
+      ]),
     [spec.nodes, edges],
   );
-  const laid = useLaid(key, () => systemGraph(spec, edges), on);
-  const placed = useMemo(() => (laid ? placedSystem(spec, laid) : null), [laid, spec]);
+  // The spec and lines drawn are the ones laid out (the last, until ELK is done with these).
+  const done = useLaidFor(key, () => systemGraph(spec, edges), on, { spec, edges });
+  const placed = useMemo(() => (done ? placedSystem(done.input.spec, done.laid) : null), [done]);
+  const shown = done?.input.spec ?? spec;
+  const drawn = done?.input.edges ?? edges;
   const nodes = useMemo((): Node[] => {
     if (!placed) return [];
     const left = placed.left - ROW_LABEL_WIDTH - ROW_LABEL_GAP;
@@ -242,18 +274,52 @@ function useSystem(
       focusable: false,
       ...FIXED,
     }));
-    const boxes: Node<SystemData>[] = spec.nodes.map((node) => ({
-      id: node.id,
-      type: "system",
-      position: placed.at[node.id] ?? { x: 0, y: 0 },
-      data: { node, added: added?.has(node.id) ?? false },
-      ...FIXED,
-    }));
-    return [...labels, ...boxes];
-  }, [placed, spec.nodes, added]);
+    // An open part holds its modules: drawn before them (React Flow places a node in its
+    // parent), its size the one its modules made.
+    const open = (node: SpecNode) => placed.sizes[node.id] !== undefined;
+    const parts = shown.nodes.filter((node) => !node.parent);
+    const boxes: Node[] = parts.map((node): Node<SystemData> | Node<PartData> => {
+      const position = placed.at[node.id] ?? { x: 0, y: 0 };
+      const opens = openable?.get(node.id) ?? 0;
+      if (open(node)) {
+        const size = placed.sizes[node.id] ?? { width: 0, height: 0 };
+        return {
+          id: node.id,
+          type: "part",
+          position,
+          style: { width: size.width, height: size.height },
+          data: { node, ...size, onToggle },
+          ...FIXED,
+        };
+      }
+      return {
+        id: node.id,
+        type: "system",
+        position,
+        data: { node, added: added?.has(node.id) ?? false, opens, onToggle },
+        ...FIXED,
+      };
+    });
+    const inside: Node<SystemData>[] = shown.nodes.flatMap((node) =>
+      node.parent
+        ? [
+            {
+              id: node.id,
+              type: "system",
+              parentId: node.parent,
+              extent: "parent" as const,
+              position: placed.at[node.id] ?? { x: 0, y: 0 },
+              data: { node, added: added?.has(node.id) ?? false, opens: 0 },
+              ...FIXED,
+            },
+          ]
+        : [],
+    );
+    return [...labels, ...boxes, ...inside];
+  }, [placed, shown.nodes, added, openable, onToggle]);
   const lines = useMemo(
     (): Edge[] =>
-      edges.map((edge, i) => ({
+      drawn.map((edge, i) => ({
         id: `e${String(i)}`,
         source: edge.from,
         target: edge.to,
@@ -267,7 +333,7 @@ function useSystem(
         markerEnd: { type: MarkerType.ArrowClosed, color: edge.verified ? VERIFIED : INFERRED },
         className: edge.verified ? "verified" : "inferred",
       })),
-    [edges, placed],
+    [drawn, placed],
   );
   return { placed: placed?.at ?? null, system: placed, nodes, lines };
 }
@@ -382,11 +448,15 @@ function Canvas({
   onSelectEdge,
   view = "flowchart",
   initialDirection = "DOWN",
+  openable,
+  onToggle,
+  every,
+  onEvery,
 }: CanvasProps) {
   const architecture = view === "architecture";
   const er = view === "er";
   const [direction, setDirection] = useState<FlowDirection>(initialDirection);
-  const system = useSystem(spec, edges, architecture, added);
+  const system = useSystem(spec, edges, architecture, added, openable, onToggle);
   const schema = useEr(spec, edges, er, added);
   const flowchart = useFlow(spec, edges, direction, !architecture && !er, added);
   const shown = architecture ? system : er ? schema : flowchart;
@@ -517,7 +587,7 @@ function Canvas({
             nodeColor={(node) => {
               if (node.type === "row") return "transparent";
               const held = (node.data as { node: SpecNode }).node;
-              if (node.type === "system") return colorOf(held);
+              if (node.type === "system" || node.type === "part") return colorOf(held);
               if (node.type === "table") return laneOf("db").color;
               return laneOf(held.layer).color;
             }}
@@ -534,6 +604,20 @@ function Canvas({
         role="toolbar"
         aria-label="Diagram tools"
       >
+        {architecture && onEvery ? (
+          <Button
+            size="icon-sm"
+            variant={every ? "secondary" : "ghost"}
+            aria-label={every ? "Only the main lines" : "Every dependency"}
+            aria-pressed={every ?? false}
+            title={every ? "Only the main lines" : "Every dependency (imports, references)"}
+            onClick={() => {
+              onEvery(!every);
+            }}
+          >
+            <Network aria-hidden />
+          </Button>
+        ) : null}
         {architecture || er ? null : (
           <Button
             size="icon-sm"

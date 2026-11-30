@@ -17,16 +17,18 @@ from sensei_engine.architecture import (
     Facts,
     Line,
     Part,
+    _cut,  # pyright: ignore[reportPrivateUsage]
     check,
     draw,
     facts_of,
+    modules_of,
     plain,
     spec_of,
     whole_app,
 )
 from sensei_engine.architecture import Draft as ArchitectureDraft
 from sensei_engine.deps import grouping
-from sensei_engine.diagrams import DiagramSpec
+from sensei_engine.diagrams import DiagramSpec, mermaid
 from sensei_engine.graph.snapshot import Edge, GraphSnapshot, Node
 from sensei_testing.anthropic import FakeAnthropic, message
 
@@ -112,7 +114,7 @@ def test_without_a_model_a_part_per_module_and_the_lines_between(graph: GraphSna
     by_id = {n.id: n for n in spec.nodes}
     assert by_id["actor:user"].label == "User"
     assert by_id["outside:postgresql"].kind == "database"
-    assert {n.label for n in spec.nodes if n.layer == "frontend"} == {"Pages"}
+    assert {n.label for n in spec.nodes if n.layer == "frontend"} == {"Web app"}
     # The user's line is inferred, and says why; every other one is the graph's.
     user = [e for e in spec.edges if e.src == "actor:user"]
     assert [(e.verified, e.inferred) for e in user] == [
@@ -122,10 +124,10 @@ def test_without_a_model_a_part_per_module_and_the_lines_between(graph: GraphSna
     assert rest
     assert all(e.verified and e.provenance == "graph" for e in rest)
     lines = {(by_id[e.src].label, by_id[e.dst].label, e.label) for e in rest}
-    assert ("Pages", "API", "HTTP requests") in lines
-    assert ("API", "App", "2 calls") in lines
-    assert ("App", "PostgreSQL", "1 reads and writes") in lines  # the one database: the tables'
-    assert ("Pages", "Stripe", "imports") in lines
+    assert ("Web app", "API", "HTTP requests") in lines
+    assert ("API", "Data", "2 calls") in lines
+    assert ("Data", "PostgreSQL", "stores its table") in lines  # it holds the table: one line
+    assert ("Web app", "Stripe", "imports") in lines
     assert DiagramSpec.from_json(spec.as_json()) == spec
 
 
@@ -224,7 +226,7 @@ async def test_what_the_model_leaves_out_is_drawn_by_its_folder(facts: Facts) ->
     fake, _ = _answers(partial, partial, {"lines": [], "steps": []})
     made = await draw(fake.client(), facts, "t", "o/items")
     labels = {n.label for n in made.spec.nodes if n.layer not in ("actor", "outside")}
-    assert labels == {"Web app", "API", "App"}  # the model's, then by folder
+    assert labels == {"Web app", "API", "Data"}  # the model's, then by tier
     assert made.problems  # it never placed them
 
 
@@ -244,12 +246,29 @@ def test_without_parts_nothing_is_drawn() -> None:
 
 
 def test_the_user_reaches_the_frontends_entries_not_every_part() -> None:
+    """The pages, not the widgets they render; of two apps, the one calling the API (not the
+    email templates no part of the app reaches)."""
     pages = Part("web/pages", "web/pages", "frontend", 10, (), 0)
     widgets = Part("web/widgets", "web/widgets", "frontend", 30, (), 0)
-    facts = Facts([pages, widgets], [Line("web/pages", "web/widgets", Counter(renders=4), 0.9)], [])
-    spec = spec_of(facts, plain(facts), "t", None)
+    emails = Part("emails", "emails", "frontend", 5, (), 0)
+    api = Part("api", "api", "api", 20, (), 0)
+    lines = [
+        Line("web/pages", "web/widgets", Counter(renders=4), 0.9),
+        Line("web/pages", "api", Counter(targets=3), 0.9),
+    ]
+    facts = Facts([pages, widgets, emails, api], lines, [])
+    components = [
+        Component("Pages", "frontend", "monitor", None, ("web/pages",)),
+        Component("Widgets", "frontend", "layout", None, ("web/widgets",)),
+        Component("Emails", "frontend", "mail", None, ("emails",)),
+        Component("API", "api", "server", None, ("api",)),
+    ]
+    spec = spec_of(facts, components, "t", None)
     reach = [e.dst for e in spec.edges if e.src == "actor:user"]
-    assert reach == [next(n.id for n in spec.nodes if n.label == "Pages")]  # not the widgets
+    assert reach == ["part:pages"]
+    # Without a model, the app's folders are one part, its modules inside.
+    drawn = spec_of(facts, plain(facts), "t", None)
+    assert {n.label for n in drawn.nodes if n.parent is None} >= {"Web app", "API"}
 
 
 def test_a_frontend_folder_named_api_is_the_frontends() -> None:
@@ -275,3 +294,191 @@ def test_tooling_is_left_out_of_an_app_that_has_more(facts: Facts) -> None:
     assert "Web app" in labels
     # Nothing but tooling: it is drawn.
     assert "Javadoc scripts" in {n.label for n in spec_of(facts, [docs], "t", None).nodes}
+
+
+def test_each_line_says_what_it_is_and_an_unsure_request_is_drawn_inferred(
+    graph: GraphSnapshot,
+) -> None:
+    """A whiteboard's lines: the page requests the API, the API calls the app's code, the app
+    stores in PostgreSQL, the page uses Stripe. A request matched to its endpoint by part of its
+    URL (0.3) is still drawn, as inferred, saying why."""
+    unsure = Edge(EdgeType.TARGETS, 0.3, Provenance.URL_LITERAL, "frontend/src/pages/Items.tsx", 9)
+    edges = [
+        (a, b, unsure if e.type is EdgeType.TARGETS else e)
+        for a, b, i in graph.graph.weighted_edge_list()
+        for e in [graph.edges[i]]
+    ]
+    graph = GraphSnapshot(graph.nodes, edges)
+    spec = whole_app(graph, grouping(FILES, FRAMEWORKS), "t")
+    label = {n.id: n.label for n in spec.nodes}
+    said = {(label[e.src], label[e.dst]): (e.relation, e.verified, e.inferred) for e in spec.edges}
+    assert said[("Web app", "API")] == (
+        "requests", False, "the requests' URLs match these endpoints only in part",
+    )  # fmt: skip
+    assert said[("API", "Data")] == ("calls", True, None)
+    assert said[("Data", "PostgreSQL")] == ("stores", True, None)
+    assert said[("Web app", "Stripe")] == ("uses", True, None)
+
+
+def test_a_line_that_requests_and_imports_is_a_request_and_shows_the_request_first() -> None:
+    line = Line("web", "api", Counter(), 0.0)
+    line.add(Edge(EdgeType.IMPORTS, 0.9, Provenance.IMPORT_RESOLVED, "a.ts", 1), ("a", "types"))
+    line.add(Edge(EdgeType.IMPORTS, 0.9, Provenance.IMPORT_RESOLVED, "a.ts", 2), ("a", "types"))
+    line.add(Edge(EdgeType.TARGETS, 0.9, Provenance.URL_LITERAL, "a.ts", 7), ("GET /x", "read"))
+    assert (line.relation, line.said()) == ("requests", "HTTP requests")
+    assert [(x.src, x.dst, x.line) for x in line.samples()] == [
+        ("GET /x", "read", 7), ("a", "types", 1),
+    ]  # fmt: skip
+
+
+def _module_graph(folders: list[str]) -> GraphSnapshot:
+    nodes = [
+        Node(f"py {folder}/m.py/f{i}", NodeKind.FUNCTION.value, f"f{i}", f"f{i}",
+             f"{folder}/m.py", 1, 5, "python", "service")
+        for folder in folders
+        for i in range(2 if folder.endswith("big") else 1)
+    ]  # fmt: skip
+    return GraphSnapshot(nodes, [])
+
+
+def test_the_folders_are_cut_so_no_code_is_left_off() -> None:
+    """More folders than parts: the largest are opened first, the rest drawn in the folder
+    holding them, and every line of code is in one part."""
+    folders = ["app/big", "app/core/a", "app/core/b", "app/core/c", "app/web/x", "app/web/y"]
+    graph = _module_graph(folders)
+    member = modules_of(graph, grouping(["app/pyproject.toml"], []))
+    layers = ["service"] * len(member)
+    cut = _cut(graph, member, layers, limit=3)
+    assert cut.folders == {"app/big", "app/core", "app/web"}
+    assert all(cut.of(folder) is not None for folder in member)
+    assert _cut(graph, member, layers).folders == set(folders)  # room for every one
+    # By size, app/core opens first; holding pages and API routes, app/web goes before it.
+    assert _cut(graph, member, layers, limit=5).folders == {
+        "app/big", "app/core/a", "app/core/b", "app/core/c", "app/web",
+    }  # fmt: skip
+    tiered = [
+        {"app/web/x": "ui", "app/web/y": "handler"}.get(folder or "", "service")
+        for folder in member
+    ]
+    assert _cut(graph, member, tiered, limit=5).folders == {
+        "app/big", "app/core", "app/web/x", "app/web/y",
+    }  # fmt: skip
+
+
+def test_a_part_of_several_modules_opens_into_them() -> None:
+    """Opened, a part shows its modules and the lines between them and out; closed, the spec
+    is as before (its Mermaid too)."""
+    nodes = [
+        _node("py api/routes/items.py/create", "api/routes/items.py"),
+        _node("py api/crud/items.py/save", "api/crud/items.py"),
+        _node("py worker/jobs.py/run", "worker/jobs.py"),
+    ]
+    at = {n.symbol_key: i for i, n in enumerate(nodes)}
+    edges = [
+        ("py api/routes/items.py/create", "py api/crud/items.py/save"),
+        ("py worker/jobs.py/run", "py api/crud/items.py/save"),
+    ]
+    graph = GraphSnapshot(nodes, [(at[a], at[b], _edge()) for a, b in edges])
+    facts = facts_of(graph, grouping(["pyproject.toml"], []))
+    api = Component("API", "api", "server", None, ("api/routes", "api/crud"))
+    worker = Component("Worker", "worker", "workflow", None, ("worker",))
+    spec = spec_of(facts, [api, worker], "t", None)
+    inner = {n.id: n for n in spec.nodes if n.parent is not None}
+    assert {(n.label, n.parent, n.note) for n in inner.values()} == {
+        ("Routes", "part:api", "api/routes"), ("Crud", "part:api", "api/crud"),
+    }  # fmt: skip
+    lines = {(e.src, e.dst) for e in spec.edges}
+    assert ("part:worker", "part:api") in lines  # closed
+    assert ("module:api/routes", "module:api/crud") in lines  # inside the part, opened
+    assert ("part:worker", "module:api/crud") in lines  # into it, opened
+    top = spec.top()
+    assert not any(n.parent for n in top.nodes)
+    assert all(not e.src.startswith("module:") for e in top.edges)
+    assert "Routes" not in mermaid(spec)
+    assert DiagramSpec.from_json(spec.as_json()) == spec
+
+
+def test_tests_and_tooling_are_not_drawn_and_the_data_layer_is_one_part() -> None:
+    """The e2e tests calling the API and the seed script writing the tables are not the app;
+    the schema's folders (``prisma``, ``db``) are its one data part."""
+
+    def made(key: str, path: str, kind: NodeKind = NodeKind.FUNCTION) -> Node:
+        name = key.rsplit("/", 1)[-1]
+        return Node(key, kind.value, name, name, path, 1, 5, "typescript")
+
+    nodes = [
+        made("ts web/pages/Home.tsx/Home", "web/pages/Home.tsx", NodeKind.COMPONENT),
+        made("ts tests/api/items.spec.ts/t", "tests/api/items.spec.ts"),
+        made("ts scripts/seed.ts/seed", "scripts/seed.ts"),
+        made("py app/alembic/versions/a1.py/upgrade", "app/alembic/versions/a1.py"),
+        made("ts web/pages/Home.test.tsx/t", "web/pages/Home.test.tsx"),
+        made("prisma prisma/schema.prisma/Item", "prisma/schema.prisma", NodeKind.ORM_MODEL),
+        made("sql db/postgresql/items.sql/item", "db/postgresql/items.sql", NodeKind.TABLE),
+    ]
+    facts = facts_of(GraphSnapshot(nodes, []), grouping(["package.json"], []))
+    assert {p.id for p in facts.parts} == {"web/pages", "prisma", "db/postgresql"}
+    names = {(c.name, c.role, c.modules) for c in plain(facts)}
+    assert ("Data", "data", ("db/postgresql", "prisma")) in names or (
+        "Data", "data", ("prisma", "db/postgresql"),
+    ) in names  # fmt: skip
+
+
+def test_a_modules_tier_is_what_its_code_does_not_where_its_folder_is() -> None:
+    """A full-stack app's API routes and queries sit under its pages' folder, among schemas
+    and helpers: the folder serving endpoints is the API, the one reading tables a service."""
+
+    def made(key: str, path: str, kind: NodeKind = NodeKind.VARIABLE) -> Node:
+        name = key.rsplit("/", 1)[-1]
+        return Node(key, kind.value, name, name, path, 1, 5, "typescript", "ui")
+
+    route, query = "web/app/api/items/route.ts", "web/queries/items.ts"
+    nodes = [
+        made("ts web/app/page.tsx/Page", "web/app/page.tsx", NodeKind.COMPONENT),
+        made(f"ts {route}/GET", route, NodeKind.FUNCTION),
+        *[made(f"ts {route}/schema{i}", route) for i in range(4)],
+        made("api_endpoint GET /api/items", route, NodeKind.API_ENDPOINT),
+        made(f"ts {query}/listItems", query, NodeKind.FUNCTION),
+        *[made(f"ts {query}/helper{i}", query) for i in range(4)],
+        made("table item", "prisma/schema.prisma", NodeKind.TABLE),
+    ]
+    at = {n.symbol_key: i for i, n in enumerate(nodes)}
+    edges = [
+        ("api_endpoint GET /api/items", f"ts {route}/GET", EdgeType.HANDLED_BY),
+        (f"ts {route}/GET", f"ts {query}/listItems", EdgeType.CALLS),
+        (f"ts {query}/listItems", "table item", EdgeType.READS),
+    ]
+    graph = GraphSnapshot(nodes, [(at[a], at[b], _edge(t)) for a, b, t in edges])
+    facts = facts_of(graph, grouping(["web/package.json"], []))
+    tiers = {p.id: p.tier for p in facts.parts}
+    assert tiers == {
+        "web/app": "frontend", "web/app/api/items": "api", "web/queries": "service",
+        "prisma": "data",
+    }  # fmt: skip
+
+
+def test_a_part_reaching_nothing_is_drawn_in_its_tiers_main_part() -> None:
+    """Without a model, a tier's lesser part joined to nothing (root config files, a website
+    no app code reaches) opens from the tier's main part, never floating alone."""
+    web = Part("web/pages", "web/pages", "frontend", 30, (), 0)
+    site = Part("site", "site", "frontend", 4, (), 0)
+    api = Part("api", "api", "api", 20, (), 0)
+    facts = Facts([web, site, api], [Line("web/pages", "api", Counter(targets=3), 0.9)], [])
+    assert [(c.name, c.modules) for c in plain(facts)] == [
+        ("Web app", ("web/pages", "site")), ("API", ("api",)),
+    ]  # fmt: skip
+
+
+def test_many_outside_systems_of_a_kind_are_one_box() -> None:
+    """A query tool's four database drivers are one "4 databases" box naming them; the
+    database holding the app's tables stays its own."""
+    from sensei_engine.architecture import Outside  # noqa: PLC0415 - a test's own
+
+    app = Part("app", "app", "service", 20, (), 0)
+    drivers = [
+        Outside(f"outside:{n.lower()}", n, "database", {"app": 1})
+        for n in ("PostgreSQL", "SQLite", "MongoDB", "MySQL")
+    ]
+    facts = Facts([app], [], drivers, Counter(app=3), Counter(app=2))
+    spec = spec_of(facts, plain(facts), "t", None)
+    outside = {n.label: n.note for n in spec.nodes if n.layer == "outside"}
+    assert outside == {"Database": None, "4 databases": "PostgreSQL, SQLite, MongoDB, MySQL"}

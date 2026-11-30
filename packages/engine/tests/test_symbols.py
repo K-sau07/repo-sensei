@@ -310,6 +310,70 @@ def test_tsx_signatures_and_jsdoc(tsx: dict[str, Symbol]) -> None:
     assert tsx["tsx src/components/Items.tsx/useItemCount()."].docstring == "Count the items."
 
 
+@pytest.mark.parametrize(("path", "language"), [("a.ts", "typescript"), ("a.js", "javascript")])
+def test_a_class_field_holding_a_function_is_a_method_with_its_signature(
+    path: str, language: str
+) -> None:
+    source = (
+        "class Form {\n"
+        "  /** Saves the form. */\n"
+        "  save = async (a) => { return a };\n"
+        "  limit = 10;\n"
+        "}\n"
+        "const api = { list: async (x) => { return x } };\n"
+    )
+    found = _extract(path, source, language)
+    prefix = f"{path.rsplit('.', 1)[1]} {path}/"
+    save = found[f"{prefix}Form#save()."]
+    assert (save.kind, save.signature, save.attrs) == (
+        SymbolKind.METHOD,
+        "save = async (a) =>",
+        {"async": True},
+    )
+    assert save.docstring == "Saves the form."
+    assert found[f"{prefix}Form#limit."].kind is SymbolKind.VARIABLE
+    assert found[f"{prefix}api.list()."].signature == "list: async (x) =>"
+
+
+def test_members_assigned_at_the_top_and_an_anonymous_default_object() -> None:
+    source = (
+        "export function Board(d) {}\n"
+        "const api = { list: () => 1 };\n"
+        "/** Pins it. */\n"
+        "Board.prototype.pin = function pin() { const go = () => 1; };\n"
+        "Board.load = (id) => id;\n"
+        "api.extra = function () {};\n"
+        "exports.helper = function () {};\n"
+        "class K { static make() {} other() {} }\n"
+        "export default { get: () => 1, put(x) { return x } };\n"
+    )
+    found = _extract("a.js", source, "javascript")
+    got = {
+        key.removeprefix("js a.js/"): (s.kind, s.attrs.get("static", False))
+        for key, s in found.items()
+    }
+    assert got == {
+        "": (SymbolKind.MODULE, False),
+        "Board().": (SymbolKind.FUNCTION, False),
+        "api.": (SymbolKind.VARIABLE, False),
+        "api.list().": (SymbolKind.METHOD, False),
+        "Board#pin().": (SymbolKind.METHOD, False),  # its instances'
+        "Board#pin().go().": (SymbolKind.FUNCTION, False),
+        "Board#load().": (SymbolKind.METHOD, True),
+        "api.extra().": (SymbolKind.METHOD, True),  # an object's: one of its methods
+        "K#": (SymbolKind.CLASS, False),
+        "K#make().": (SymbolKind.METHOD, True),
+        "K#other().": (SymbolKind.METHOD, False),
+        "default.": (SymbolKind.VARIABLE, False),
+        "default.get().": (SymbolKind.METHOD, False),
+        "default.put().": (SymbolKind.METHOD, False),
+    }  # exports.helper: exports isn't the file's own name
+    pin = found["js a.js/Board#pin()."]
+    assert (pin.start_line, pin.end_line, pin.docstring) == (4, 4, "Pins it.")
+    assert pin.signature == "Board.prototype.pin = function pin()"
+    assert found["js a.js/default."].attrs["default_export"] is True
+
+
 def test_tsx_exports(tsx: dict[str, Symbol]) -> None:
     def attrs(name: str) -> dict[str, object]:
         return tsx[f"tsx src/components/Items.tsx/{name}"].attrs

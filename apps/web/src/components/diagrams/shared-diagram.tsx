@@ -10,10 +10,11 @@ import { useState } from "react";
 
 import { DelayedSpinner } from "@/components/primitives/delayed-spinner";
 import { $api } from "@/lib/api/client";
-import { outline, specOf, verifiedPercent, type SpecNode } from "@/lib/api/diagrams";
+import { outline, specOf, verifiedPercent, type Diagram, type SpecNode } from "@/lib/api/diagrams";
 import { ApiError } from "@/lib/api/errors";
 
 import { DiagramCanvas } from "./diagram-canvas";
+import { useOpenParts } from "./use-open-parts";
 
 export function SharedDiagramView() {
   const { token } = useParams<{ token: string }>();
@@ -47,7 +48,32 @@ export function SharedDiagramView() {
     );
   }
   const { diagram, repo, redacted } = shared.data;
+  return (
+    <Shared
+      diagram={diagram}
+      repo={repo ?? null}
+      redacted={redacted}
+      selected={selected}
+      onSelect={setSelected}
+    />
+  );
+}
+
+function Shared({
+  diagram,
+  repo,
+  redacted,
+  selected,
+  onSelect,
+}: {
+  diagram: Diagram;
+  repo: string | null;
+  redacted: boolean;
+  selected: SpecNode | null;
+  onSelect: (node: SpecNode | null) => void;
+}) {
   const spec = specOf(diagram);
+  const parts = useOpenParts(spec, spec.edges);
   return (
     <div className="flex min-h-dvh flex-col" data-testid="shared-diagram">
       <header className="flex flex-wrap items-center gap-3 border-b border-line px-6 py-3">
@@ -69,16 +95,24 @@ export function SharedDiagramView() {
       </header>
       <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[minmax(0,1fr)_22rem]">
         <DiagramCanvas
-          spec={spec}
-          edges={spec.edges}
+          spec={parts.spec}
+          edges={parts.edges}
           mermaid={diagram.mermaid}
           title={diagram.title}
           selected={selected?.id ?? null}
-          onSelect={setSelected}
+          onSelect={onSelect}
+          {...(parts.architecture
+            ? {
+                openable: parts.openable,
+                onToggle: parts.toggle,
+                every: parts.every,
+                onEvery: parts.setEvery,
+              }
+            : {})}
         />
         <section aria-label="Outline" className="hidden border-l border-line md:block">
           <ol className="list-decimal py-2 pr-3 pl-8 text-xs">
-            {outline(spec).map((step, i) => (
+            {outline({ ...parts.spec, edges: parts.edges }).map((step, i) => (
               <li key={`${String(i)}-${step}`} className="py-0.5">
                 {step}
               </li>

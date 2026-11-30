@@ -400,3 +400,187 @@ def test_a_helper_that_hands_its_url_on_is_followed_through_a_default_export() -
         ("GET", "/invoices/{}"),
         ("GET", "/accounts"),
     }
+
+
+def test_a_thunk_issues_its_request_with_a_relative_url_constant() -> None:
+    """Redux Toolkit's shape: a module ``const`` holds the request (no function of its own), the
+    URL is a constant with no leading slash, and the anonymous payload creator's parameter is a
+    hole, not a wrapper's (nothing can call it by name)."""
+    graph = _graph(
+        {
+            "web/books.reducer.ts": textwrap.dedent(
+                """
+                import axios from "axios"
+                import { createAsyncThunk } from "@reduxjs/toolkit"
+
+                const apiUrl = "api/books"
+
+                export const getBook = createAsyncThunk("book/fetch", async (id: string) => {
+                  const requestUrl = `${apiUrl}/${id}`
+                  return axios.get(requestUrl)
+                })
+
+                export const createBook = createAsyncThunk("book/create", async (book) =>
+                  axios.post(apiUrl, book),
+                )
+                """
+            )
+        }
+    )
+    assert {(c.method, c.url) for c in graph.calls} == {
+        ("GET", "api/books/{}"),
+        ("POST", "api/books"),
+    }
+    issuers = {e.src.rsplit("/", 1)[-1] for e in graph.edges}
+    assert issuers == {"getBook.", "createBook."}
+
+
+HOOK_CLIENT = {
+    "web/src/lib/url.ts": """
+        export function withQuery(path: string, params: object = {}): string {
+          const qs = new URLSearchParams(params as any).toString()
+          return qs ? `${path}?${qs}` : path
+        }
+    """,
+    "web/src/lib/fetch.ts": """
+        import { withQuery } from "./url"
+        export async function request(method: string, url: string, body?: string) {
+          return fetch(url, { method, body })
+        }
+        export async function httpGet(path: string, params: object = {}) {
+          return request("GET", withQuery(path, params))
+        }
+        export async function httpPost(path: string, params: object = {}) {
+          return request("POST", path, JSON.stringify(params))
+        }
+    """,
+    "web/src/hooks/useApi.ts": """
+        import { useCallback } from "react"
+        import { httpGet, httpPost } from "../lib/fetch"
+        export function useApi() {
+          const apiUrl = (url: string) => `/api${url}`
+          return {
+            get: useCallback(async (url: string, params: object = {}) => {
+              return httpGet(apiUrl(url), params)
+            }, []),
+            post: useCallback(async (url: string, params: object = {}) => {
+              return httpPost(apiUrl(url), params)
+            }, []),
+          }
+        }
+    """,
+    "web/src/hooks/useBook.ts": """
+        import { useApi } from "./useApi"
+        export function useBook(bookId: string) {
+          const { get, useQuery } = useApi()
+          return useQuery({ queryKey: ["book"], queryFn: () => get(`/books/${bookId}`) })
+        }
+        export function useUpdate(path: string) {
+          const { post, useMutation } = useApi()
+          return useMutation({ mutationFn: (data) => post(path, data) })
+        }
+        export function useShelf(shelfId: string) {
+          const { get: load } = useApi()
+          return load(`/shelves/${shelfId}/books`)
+        }
+    """,
+    "web/src/components/BookForm.tsx": """
+        import { useUpdate } from "../hooks/useBook"
+        export function BookForm() {
+          const { mutateAsync } = useUpdate("/books")
+          return null
+        }
+    """,
+    "web/src/api/users.ts": """
+        import axios from "axios"
+        export function getUser(id: string) {
+          return axios.get(`/api/users/${id}`)
+        }
+        export function getAny(path: string) {
+          return axios.get(path)
+        }
+    """,
+}
+
+
+def test_a_hook_handing_out_request_functions_is_followed_to_where_they_are_called() -> None:
+    """``useApi`` returns ``{get, post}`` (``useCallback``s prefixing ``/api``) over ``request``,
+    whose method is a parameter: each request is made where a URL is handed in (``get(`/books/
+    ${id}`)``, ``useUpdate("/books")`` handing its parameter to ``post``, a renamed binding),
+    issued by ``useApi``, the innermost code shaping it. A function nothing calls that puts its
+    parameter after a path segment is a request of its own; one handing a bare path on is none."""
+    graph = _graph({p: textwrap.dedent(t).lstrip() for p, t in HOOK_CLIENT.items()})
+    found = {(c.method, c.url, c.evidence_path) for c in graph.calls}
+    assert found == {
+        ("GET", "/api/books/{}", "web/src/hooks/useBook.ts"),
+        ("POST", "/api/books", "web/src/components/BookForm.tsx"),
+        ("GET", "/api/shelves/{}/books", "web/src/hooks/useBook.ts"),
+        ("GET", "/api/users/{}", "web/src/api/users.ts"),
+    }
+    issuers = {e.dst.split(" ")[2]: e.src.rsplit("/", 1)[-1] for e in graph.edges}
+    assert issuers == {
+        "/api/books/{}": "useApi().",
+        "/api/books": "useApi().",
+        "/api/shelves/{}/books": "useApi().",
+        "/api/users/{}": "getUser().",
+    }
+
+
+def test_a_url_through_a_helper_not_worked_out_has_an_unknown_base() -> None:
+    """``getApiUrl(url)`` picks its base by the environment (nothing to evaluate here): the
+    request keeps the URL handed in, after a base not known, not as if it had none."""
+    graph = _graph(
+        {
+            "web/src/url.ts": textwrap.dedent(
+                """
+                export function getApiUrl(url: string, options: any = {}) {
+                  const { apiUrl = process.env.apiUrl || "" } = options
+                  return apiUrl ? join(apiUrl, url) : join("/api", url)
+                }
+                """
+            ),
+            "web/src/useApi.ts": textwrap.dedent(
+                """
+                import { getApiUrl } from "./url"
+                export function useApi() {
+                  return { get: (url: string) => fetch(getApiUrl(url)) }
+                }
+                export function useBook(id: string) {
+                  const { get } = useApi()
+                  return get(`/books/${id}`)
+                }
+                """
+            ),
+        }
+    )
+    assert {(c.method, c.url) for c in graph.calls} == {("GET", "{}/books/{}")}
+
+
+def test_a_wrapper_imported_through_a_barrel_is_followed() -> None:
+    """``import { useUpdate } from "../hooks"``, its index ``export * from "./useBook"`` (or
+    ``export { useBook as useUpdate }``): the wrapper is the one the barrel re-exports."""
+    files = dict(HOOK_CLIENT)
+    files["web/src/hooks/index.ts"] = """
+        export * from "./useApi"
+        export { useUpdate as useSave } from "./useBook"
+        export * from "./useBook"
+    """
+    files["web/src/components/BookForm.tsx"] = """
+        import { useUpdate } from "../hooks"
+        export function BookForm() {
+          const { mutateAsync } = useUpdate("/books")
+          return null
+        }
+    """
+    files["web/src/components/ShelfForm.tsx"] = """
+        import { useSave } from "@/hooks"
+        export function ShelfForm() {
+          const { mutateAsync } = useSave("/shelves")
+          return null
+        }
+    """
+    files["web/tsconfig.json"] = '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}'
+    graph = _graph({p: textwrap.dedent(t).lstrip() for p, t in files.items()})
+    found = {(c.method, c.url, c.evidence_path) for c in graph.calls}
+    assert ("POST", "/api/books", "web/src/components/BookForm.tsx") in found
+    assert ("POST", "/api/shelves", "web/src/components/ShelfForm.tsx") in found

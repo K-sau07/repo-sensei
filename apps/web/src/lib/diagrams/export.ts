@@ -70,11 +70,14 @@ export function exportSystemSvg(
   placed: PlacedSystem,
 ): string {
   const byId = new Map(spec.nodes.map((n) => [n.id, n]));
+  // A module is placed in its open part; an open part is as large as its modules make it.
   const box = (id: string) => {
     const node = byId.get(id);
-    const at = placed.at[id] ?? { x: 0, y: 0 };
-    const size = node ? sizeOf(node) : { width: NODE_WIDTH, height: NODE_HEIGHT };
-    return { ...at, ...size };
+    const own = placed.at[id] ?? { x: 0, y: 0 };
+    const up = node?.parent ? (placed.at[node.parent] ?? { x: 0, y: 0 }) : { x: 0, y: 0 };
+    const size =
+      placed.sizes[id] ?? (node ? sizeOf(node) : { width: NODE_WIDTH, height: NODE_HEIGHT });
+    return { x: own.x + up.x, y: own.y + up.y, ...size };
   };
   const all = spec.nodes.map((n) => box(n.id));
   const minX = Math.min(0, ...all.map((b) => b.x)) - PAD;

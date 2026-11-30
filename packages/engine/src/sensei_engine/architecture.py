@@ -32,6 +32,7 @@ the diagram doesn't have is left out. Tooling, scripts and docs (role ``other``)
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -44,7 +45,7 @@ from pydantic import BaseModel, Field, ValidationError
 from sensei_core.logging import get_logger
 from sensei_core.models import EdgeType, NodeKind, Provenance
 from sensei_core.orgs.model_choices import StepChoice
-from sensei_engine.deps import DEPENDS, MIN_CONF, Grouping, group_of
+from sensei_engine.deps import DEPENDS, MIN_CONF, TOP, Grouping, group_of
 from sensei_engine.diagrams import (
     MAX_MEMBERS,
     DiagramSpec,
@@ -55,7 +56,7 @@ from sensei_engine.diagrams import (
     Step,
 )
 from sensei_engine.graph.snapshot import Edge, GraphSnapshot, Node
-from sensei_engine.graph.trace import layer_of
+from sensei_engine.graph.trace import TEST_PATH, layer_of
 from sensei_engine.llm.anthropic_client import (
     AnthropicClient,
     LLMError,
@@ -73,6 +74,8 @@ FLOW_PROMPT_VERSION = "architecture-flow.v1"
 MAX_PARTS = 24  # modules shown to the model
 MAX_PLAIN = 12  # parts drawn without one
 MAX_LINES = 60
+MAX_INNER_LINES = 160  # of open parts' modules
+MIN_MODULES = 2  # a part opens into its modules when it has this many
 MAX_OUTSIDE = 10
 MIN_PARTS_IN_LAYERS = 4  # fewer modules with code in a layer than this: the rest are shown too
 MAX_COMPONENTS = 12
@@ -101,6 +104,11 @@ TIER_OF: Mapping[str, Role] = {
     "ui": "frontend", "state": "frontend", "client": "frontend", "route": "api",
     "handler": "api", "service": "service", "db": "data", "other": "other",
 }  # fmt: skip
+# A part named for its tier, when its folder's name is another part's too ("API (src)").
+TIER_NAMES: Mapping[str, str] = {
+    "frontend": "Web app", "api": "API", "service": "Services", "worker": "Workers",
+    "data": "Data", "other": "Other",
+}  # fmt: skip
 ROLE_ICON: Mapping[str, str] = {
     "frontend": "monitor", "api": "server", "service": "cog", "worker": "workflow",
     "data": "database", "other": "box",
@@ -127,6 +135,25 @@ VERBS = {
     "maps_to": "maps", "inherits": "extends", "implements": "implements",
     "publishes": "publishes", "consumes": "consumes", "tests": "tests",
 }  # fmt: skip
+# What a line is, as a whiteboard draws it, strongest first: a request over HTTP (or GraphQL),
+# a message on a queue, code calling code, code reading and writing tables, a system outside
+# used; "depends" is the rest (imports, references, renders, inherits), drawn only when asked.
+RELATIONS = ("requests", "messages", "calls", "stores", "uses", "depends")
+RELATION_OF: Mapping[str, str] = {
+    "targets": "requests", "resolves": "requests", "publishes": "messages",
+    "consumes": "messages", "calls": "calls", "uses_hook": "calls", "injects": "calls",
+    "handled_by": "calls", "issues_request": "calls", "reads": "stores", "writes": "stores",
+}  # fmt: skip
+# The edges that cross the app's layers: counted however sure (a request matched to its
+# endpoint by part of its URL is still the frontend calling the API), unsure ones inferred.
+LINKS = frozenset({
+    EdgeType.TARGETS, EdgeType.HANDLED_BY, EdgeType.RESOLVES, EdgeType.ISSUES_REQUEST,
+    EdgeType.READS, EdgeType.WRITES, EdgeType.PUBLISHES, EdgeType.CONSUMES,
+})  # fmt: skip
+
+
+def relation_of(edge_type: str) -> str:
+    return RELATION_OF.get(edge_type, "depends")
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,11 +262,51 @@ class Line:
     seen: dict[tuple[str, str], tuple[str | None, int | None]] = field(
         default_factory=dict[tuple[str, str], tuple[str | None, int | None]]
     )
+    # Each pair's strongest relation, and each relation's surest edge.
+    kinds: dict[tuple[str, str], int] = field(default_factory=dict[tuple[str, str], int])
+    sure: dict[str, float] = field(default_factory=dict[str, float])
+
+    def add(self, edge: Edge, pair: tuple[str, str]) -> None:
+        relation = relation_of(edge.type.value)
+        self.types[edge.type.value] += 1
+        self.confidence = max(self.confidence, edge.confidence)
+        self.sure[relation] = max(self.sure.get(relation, 0.0), edge.confidence)
+        self.pairs[pair] += 1
+        self.seen.setdefault(pair, (edge.evidence_path, edge.evidence_line))
+        rank = RELATIONS.index(relation)
+        self.kinds[pair] = min(self.kinds.get(pair, rank), rank)
+
+    def join(self, other: Line) -> None:
+        self.types += other.types
+        self.confidence = max(self.confidence, other.confidence)
+        for relation, sure in other.sure.items():
+            self.sure[relation] = max(self.sure.get(relation, 0.0), sure)
+        self.pairs += other.pairs
+        for pair, where in other.seen.items():
+            self.seen.setdefault(pair, where)
+        for pair, rank in other.kinds.items():
+            self.kinds[pair] = min(self.kinds.get(pair, rank), rank)
+
+    @property
+    def relation(self) -> str:
+        """Its strongest relation (a line that requests and imports is a request)."""
+        found = {relation_of(kind) for kind in self.types}
+        return next((r for r in RELATIONS if r in found), "depends")
+
+    def said(self) -> str:
+        """``12 HTTP requests``: its edges of its relation, by their most common type."""
+        relation = self.relation
+        return _verb(Counter({k: n for k, n in self.types.items() if relation_of(k) == relation}))
 
     def samples(self, limit: int = MAX_SAMPLES) -> tuple[Sample, ...]:
+        """The code behind it, its relation's first (a request's call before an import)."""
+        ranked = sorted(
+            self.pairs.items(),
+            key=lambda item: (self.kinds.get(item[0], len(RELATIONS)), -item[1], item[0]),
+        )
         return tuple(
             Sample(src, dst, *self.seen.get((src, dst), (None, None)))
-            for (src, dst), _ in self.pairs.most_common(limit)
+            for (src, dst), _ in ranked[:limit]
         )
 
 
@@ -249,6 +316,7 @@ class Outside:
     name: str
     kind: str
     users: Mapping[str, int]  # module → its imports of it
+    note: str | None = None  # the systems a gathered box stands for
 
 
 @dataclass(slots=True)
@@ -259,6 +327,7 @@ class Facts:
     lines: list[Line]
     outside: list[Outside]
     data_users: Counter[str] = field(default_factory=Counter[str])  # module → its table edges
+    tables: Counter[str] = field(default_factory=Counter[str])  # module → the tables it holds
 
 
 def _known(ecosystem: str, imported: str) -> Known | None:
@@ -306,6 +375,160 @@ def modules_of(graph: GraphSnapshot, roots: Grouping) -> list[str | None]:
     return member
 
 
+# Code that is not the running app: tests, and the tooling around it (scripts, Docker files,
+# docs, examples, fixtures, the migrations run at deploy). It is not drawn.
+NOT_THE_APP = re.compile(
+    r"(^|/)(scripts?|tools?|tooling|bin|docker|\.github|\.circleci|docs?|examples?|"
+    r"benchmarks?|fixtures?|mocks?|__mocks__|stories|storybook|alembic|migrations?)/"
+)
+
+
+def _left_out(node: Node, folder: str | None) -> bool:
+    """Whether code is left off the architecture: a test's, or tooling's (by its folder, or a
+    fact's: the folder of the code it is bound to)."""
+    if folder is None:
+        return True
+    where = f"{folder}/"
+    return bool(
+        TEST_PATH.search(where)
+        or NOT_THE_APP.search(where)
+        or (node.path is not None and TEST_PATH.search(node.path))
+    )
+
+
+def _layers(graph: GraphSnapshot) -> list[str]:
+    """Each node's layer, as a trace's; a function an endpoint is handled by is the API's,
+    wherever its file is (a Next.js route file's ``GET``, under the app's pages)."""
+    handled = {
+        b
+        for _, b, i in graph.graph.weighted_edge_list()
+        if graph.edges[i].type is EdgeType.HANDLED_BY
+    }
+    return ["handler" if i in handled else layer_of(n, None) for i, n in enumerate(graph.nodes)]
+
+
+# What says a module's tier, whatever its folder: what its code is or does.
+TELLING_KINDS = frozenset({
+    "component", "hook", "http_client_call", "api_endpoint", "graphql_operation", "rpc_method",
+    "table", "orm_model", "topic",
+})  # fmt: skip
+
+
+def _votes(graph: GraphSnapshot) -> list[str | None]:
+    """Each node's say in its module's tier, by what it is or does (None: none): a function an
+    endpoint is handled by is the API's, a component, hook or request the frontend's, a table
+    or model the data's, a function reading or writing one a service's. A full-stack app's
+    folders say little (a Next.js app's route files and queries are all under its pages)."""
+    handled: set[int] = set()
+    stores: set[int] = set()
+    for a, b, i in graph.graph.weighted_edge_list():
+        kind = graph.edges[i].type
+        if kind is EdgeType.HANDLED_BY:
+            handled.add(b)
+        elif kind in (EdgeType.READS, EdgeType.WRITES):
+            stores.add(a)
+    found: list[str | None] = []
+    for i, node in enumerate(graph.nodes):
+        if i in handled:
+            found.append("handler")
+        elif node.kind in TELLING_KINDS:
+            found.append(layer_of(node, None))
+        elif i in stores:
+            found.append("service")
+        else:
+            found.append(None)
+    return found
+
+
+MIXED = 0.15  # a folder's second tier, at least this share of its code: it holds two tiers
+
+
+def _weights(
+    member: Sequence[str | None], layers: Sequence[str], votes: Sequence[str | None]
+) -> tuple[Counter[str], defaultdict[str, Counter[str]]]:
+    """Each folder's code in a layer (every node's, in an app with none), and its tiers."""
+    weights: Counter[str] = Counter()
+    tiers: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    for folder, layer, vote in zip(member, layers, votes, strict=True):
+        if folder is not None and layer != "other":
+            weights[folder] += 1
+            if vote is not None:
+                tiers[folder][TIER_OF.get(vote, "other")] += 1
+    if not weights:
+        weights.update(folder for folder in member if folder is not None)
+    return weights, tiers
+
+
+def _cut(
+    graph: GraphSnapshot,
+    member: list[str | None],
+    layers: list[str],
+    limit: int = MAX_PARTS,
+    votes: Sequence[str | None] | None = None,
+) -> Cut:
+    """The folders the app's code is drawn in: at most ``limit``, holding all of it. From the
+    top, a folder holding two tiers' code (pages and API routes) is opened first, then the
+    largest, into its subfolders while they fit (one holding code of its own stays, for that
+    code; one with no code and a single subfolder is passed through). Code in a layer counts
+    (the rest only in an app with none)."""
+    weights, tiers = _weights(member, layers, votes if votes is not None else layers)
+    total: Counter[str] = Counter()
+    children: defaultdict[str, set[str]] = defaultdict(set)
+    for folder, n in list(weights.items()):
+        total[folder] += n
+        held = Counter(tiers[folder])
+        at: str = folder
+        while at != TOP:
+            up: str = posixpath.dirname(at) or TOP
+            children[up].add(at)
+            total[up] += n
+            if up != folder:
+                tiers[up] += held
+            at = up
+
+    def mixed(folder: str) -> bool:
+        counts = sorted(tiers[folder].values(), reverse=True)
+        return len(counts) > 1 and counts[1] >= MIXED * total[folder]
+
+    def through(folder: str) -> str:
+        while not weights[folder] and len(children[folder]) == 1:
+            folder = next(iter(children[folder]))
+        return folder
+
+    cut = {through(TOP)} if total else set[str]()
+    opened: set[str] = set()
+    while True:
+        for folder in sorted(cut - opened, key=lambda f: (not mixed(f), -total[f], f)):
+            if not children[folder]:
+                continue
+            parts = {through(c) for c in children[folder]}
+            if weights[folder]:
+                parts.add(folder)
+            if len(cut) - 1 + len(parts) <= limit:
+                opened.add(folder)
+                cut = (cut - {folder}) | parts
+                break
+        else:
+            return Cut(frozenset(cut))
+
+
+@dataclass(frozen=True, slots=True)
+class Cut:
+    """The folders code is drawn in (:func:`_cut`)."""
+
+    folders: frozenset[str]
+
+    def of(self, folder: str | None) -> str | None:
+        """The cut folder holding ``folder`` (None: none does, it is not drawn)."""
+        while folder is not None:
+            if folder in self.folders:
+                return folder
+            if folder == TOP:
+                return None
+            folder = posixpath.dirname(folder) or TOP
+        return None
+
+
 API_LAYERS = frozenset({"route", "handler"})
 ENDPOINTS = frozenset({"endpoint"})
 
@@ -324,15 +547,26 @@ def _tier(counts: Counter[str], *, serves: bool = True) -> Role:
     return TIER_OF.get(ranked[0][1], "other") if ranked else "other"
 
 
-def _parts(graph: GraphSnapshot, member: list[str | None]) -> list[Part]:
-    """The largest modules, each in its tier, with what it holds."""
+def _parts(
+    graph: GraphSnapshot,
+    member: list[str | None],
+    of: list[str],
+    votes: Sequence[str | None] | None = None,
+) -> list[Part]:
+    """The largest modules, each in its tier (by what its code is or does, :func:`_votes`;
+    else by ``of``, each node's layer), with what it holds."""
     sizes: Counter[str] = Counter()
     layers: defaultdict[str, Counter[str]] = defaultdict(Counter)
-    for node, group in zip(graph.nodes, member, strict=True):
+    said: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    for layer, vote, group in zip(of, votes or [None] * len(of), member, strict=True):
         if group is not None:
             sizes[group] += 1
-            layers[group][layer_of(node, None)] += 1
-    tiers: dict[str, Role] = {group: _tier(layers[group]) for group in sizes}
+            layers[group][layer] += 1
+            if vote is not None:
+                said[group][vote] += 1
+    tiers: dict[str, Role] = {
+        group: _tier(said[group]) if said[group] else _tier(layers[group]) for group in sizes
+    }
     ranked = sorted(sizes, key=lambda group: (-sizes[group], group))
     layered = [group for group in ranked if tiers[group] != "other"]
     chosen = (layered if len(layered) >= MIN_PARTS_IN_LAYERS else ranked)[:MAX_PARTS]
@@ -347,7 +581,7 @@ def _parts(graph: GraphSnapshot, member: list[str | None]) -> list[Part]:
         listed = sorted(set(members[group]))
         tier = tiers[group]
         if tier == "api" and not any(kind in ENDPOINTS for _, _, kind in listed):
-            tier = _tier(layers[group], serves=False)
+            tier = _tier(said[group] or layers[group], serves=False)
         parts.append(
             Part(
                 group, group, tier, sizes[group],
@@ -359,10 +593,12 @@ def _parts(graph: GraphSnapshot, member: list[str | None]) -> list[Part]:
 
 
 def _counts(edge: Edge) -> bool:
+    """Whether an edge is drawn: the graph's own (no model's guess), sure enough, or one of the
+    links across layers however sure (:data:`LINKS`)."""
     return (
         edge.type in DEPENDS
         and edge.provenance is not Provenance.LLM_INFERRED
-        and edge.confidence >= MIN_CONF
+        and (edge.confidence >= MIN_CONF or edge.type in LINKS)
     )
 
 
@@ -379,11 +615,7 @@ def _lines(graph: GraphSnapshot, member: list[str | None], kept: set[str]) -> li
         line = joined.get((src, dst))
         if line is None:
             line = joined[(src, dst)] = Line(src, dst, Counter(), 0.0)
-        line.types[edge.type.value] += 1
-        line.confidence = max(line.confidence, edge.confidence)
-        pair = (_said(graph.nodes[a]), _said(graph.nodes[b]))
-        line.pairs[pair] += 1
-        line.seen.setdefault(pair, (edge.evidence_path, edge.evidence_line))
+        line.add(edge, (_said(graph.nodes[a]), _said(graph.nodes[b])))
     return sorted(joined.values(), key=lambda line: (-sum(line.types.values()), line.src, line.dst))
 
 
@@ -418,7 +650,7 @@ def _key_code(
     }
 
 
-def _outside(graph: GraphSnapshot, kept: set[str]) -> list[Outside]:
+def _outside(graph: GraphSnapshot, kept: set[str], cut: Cut) -> list[Outside]:
     """The outside systems the kept modules import (see :data:`KNOWN`)."""
     by_name: dict[str, tuple[Known, Counter[str]]] = {}
     for (ecosystem, imported), used in usage(graph).items():
@@ -427,7 +659,7 @@ def _outside(graph: GraphSnapshot, kept: set[str]) -> list[Outside]:
             continue
         held = by_name.setdefault(known.name, (known, Counter[str]()))
         for path, count in used.files.items():
-            module = path.rpartition("/")[0] or "."
+            module = cut.of(path.rpartition("/")[0] or TOP)
             if module in kept:
                 held[1][module] += count
     found = [
@@ -441,8 +673,15 @@ def _outside(graph: GraphSnapshot, kept: set[str]) -> list[Outside]:
 
 def facts_of(graph: GraphSnapshot, roots: Grouping) -> Facts:
     """The modules, their lines and the outside systems (see the module)."""
-    member = modules_of(graph, roots)
-    found = _parts(graph, member)
+    folders = [
+        None if _left_out(node, folder) else folder
+        for node, folder in zip(graph.nodes, modules_of(graph, roots), strict=True)
+    ]
+    layers = _layers(graph)
+    votes = _votes(graph)
+    cut = _cut(graph, folders, layers, votes=votes)
+    member = [cut.of(folder) for folder in folders]
+    found = _parts(graph, member, layers, votes)
     kept = {part.id for part in found}
     keys = _key_code(graph, member, kept)
     parts = [replace(part, key=keys.get(part.id, ())) for part in found]
@@ -454,7 +693,12 @@ def facts_of(graph: GraphSnapshot, roots: Grouping) -> Facts:
         module = member[a]
         if graph.nodes[b].kind in tables and module in kept:
             data_users[module] += 1
-    return Facts(parts, _lines(graph, member, kept), _outside(graph, kept), data_users)
+    held = Counter(
+        module
+        for node, module in zip(graph.nodes, member, strict=True)
+        if node.kind == NodeKind.TABLE.value and module in kept
+    )
+    return Facts(parts, _lines(graph, member, kept), _outside(graph, kept, cut), data_users, held)
 
 
 # ---------------------------------------------------------------- the model's grouping
@@ -596,20 +840,89 @@ def _humane(label: str) -> str:
     return " ".join(said)[:MAX_NAME]
 
 
+# Folders holding several projects side by side (a monorepo's apps/web and apps/admin).
+CONTAINERS = frozenset({"apps", "packages", "services", "libs", "modules", "projects"})
+
+
+def _project(module: str) -> str:
+    """The project folder a module is in: its top folder (``frontend``, ``backend``, ``src``),
+    or a monorepo's app (``apps/web``)."""
+    if module == TOP:
+        return TOP
+    parts = module.split("/")
+    return "/".join(parts[:2]) if parts[0] in CONTAINERS and len(parts) > 1 else parts[0]
+
+
+def _folded(
+    facts: Facts, held: dict[tuple[Role, str], list[Part]]
+) -> dict[tuple[Role, str], list[Part]]:
+    """``held`` with a tier's lesser parts that reach nothing (no line to another part, no
+    system outside used, no table) in its largest part, as modules of it: drawn alone they
+    would float, their code joined to nothing."""
+    group = {p.id: key for key, members in held.items() for p in members}
+    joined = {group[m] for line in facts.lines for m in (line.src, line.dst) if m in group} & {
+        key
+        for line in facts.lines
+        if line.src in group and line.dst in group and group[line.src] != group[line.dst]
+        for key in (group[line.src], group[line.dst])
+    }
+    used = {m for o in facts.outside for m in o.users} | set(facts.data_users) | set(facts.tables)
+    joined |= {group[m] for m in used if m in group}
+    size = {key: sum(p.size for p in members) for key, members in held.items()}
+    out: dict[tuple[Role, str], list[Part]] = {}
+    for tier in dict.fromkeys(key[0] for key in held):
+        keys = sorted((k for k in held if k[0] == tier), key=lambda k: (-size[k], k[1]))
+        main = keys[0]
+        out[main] = list(held[main])
+        for key in keys[1:]:
+            if key in joined:
+                out[key] = list(held[key])
+            else:
+                out[main] += held[key]
+    return out
+
+
 def plain(facts: Facts, left: Iterable[str] | None = None) -> list[Component]:
-    """A part per module (the largest :data:`MAX_PLAIN`, or those in ``left``), named by its
-    folder: the grouping drawn without a model."""
+    """The grouping drawn without a model, as a whiteboard has it: a part per tier of each
+    project (a repository's ``frontend`` and ``backend``, or all of ``src``), the data layer one
+    part, each opening into its modules. A tier's largest part is named for it ("Web app",
+    "API"), another by its project's folder ("Packages"). More than :data:`MAX_PLAIN`: a part
+    per tier."""
     wanted = set(left) if left is not None else None
     parts = [p for p in facts.parts if wanted is None or p.id in wanted]
-    if wanted is None:
-        parts = parts[:MAX_PLAIN]
-    names: Counter[str] = Counter(_humane(p.label) for p in parts)
+
+    def grouped(by_project: bool) -> dict[tuple[Role, str], list[Part]]:
+        held: dict[tuple[Role, str], list[Part]] = {}
+        for part in parts:
+            folder = _project(part.id) if by_project and part.tier != "data" else TOP
+            held.setdefault((part.tier, folder), []).append(part)
+        return held
+
+    held = grouped(by_project=True)
+    if len(held) > MAX_PLAIN:
+        held = grouped(by_project=False)
+    held = _folded(facts, held)
+    size = {key: sum(p.size for p in members) for key, members in held.items()}
+    # A tier's largest part is named for the tier; another, by its folder ("Packages").
+    main = {
+        tier: max((k for k in held if k[0] == tier), key=lambda k: (size[k], k[1]))
+        for tier, _ in held
+    }
+    names: Counter[str] = Counter(_humane(key[1]) for key in held if main[key[0]] != key)
+
+    def named(tier: Role, folder: str) -> str:
+        if main[tier] == (tier, folder):
+            return TIER_NAMES[tier]
+        said = _humane(folder)
+        return said if names[said] == 1 else f"{said} {TIER_NAMES[tier].lower()}"[:MAX_NAME]
+
+    ranked = sorted(held.items(), key=lambda item: -sum(p.size for p in item[1]))
     return [
         Component(
-            _humane(p.label) if names[_humane(p.label)] == 1 else p.label[:MAX_NAME],
-            p.tier, ROLE_ICON[p.tier], None, (p.id,),
+            named(tier, folder), tier, ROLE_ICON[tier], None,
+            tuple(p.id for p in sorted(members, key=lambda p: (-p.size, p.id))),
         )
-        for p in parts
+        for (tier, folder), members in ranked
     ]  # fmt: skip
 
 
@@ -655,29 +968,77 @@ def _part_nodes(
     return nodes, owner
 
 
-def _part_lines(facts: Facts, owner: Mapping[str, str]) -> list[SpecEdge]:
-    """The modules' lines between components, joined and counted (the graph's: verified)."""
+def _modules(
+    facts: Facts, components: Sequence[Component], owner: Mapping[str, str]
+) -> tuple[list[SpecNode], dict[str, str]]:
+    """The modules a part opens into (one of several modules: a part of one has none), each
+    with what it holds; and each module's node when its part is open (its own, else its
+    part's)."""
+    parts = {p.id: p for p in facts.parts}
+    nodes: list[SpecNode] = []
+    inner = dict(owner)
+    for component in components:
+        modules = [m for m in component.modules if m in parts]
+        if len(modules) < MIN_MODULES or modules[0] not in owner:
+            continue
+        names = Counter(_humane(m) for m in modules)
+        for module in modules:
+            part = parts[module]
+            listed = list(dict.fromkeys([*part.members, *part.key]))
+            key = f"module:{module}"
+            inner[module] = key
+            nodes.append(
+                SpecNode(
+                    key, _humane(module) if names[_humane(module)] == 1 else module[-MAX_NAME:],
+                    component.role, "module", None, 0, 0, tuple(listed[:MAX_PART_MEMBERS]),
+                    max(0, len(listed) - MAX_PART_MEMBERS), note=module, size=part.size,
+                    parent=owner[module],
+                )
+            )  # fmt: skip
+    return nodes, inner
+
+
+def _is_inner(key: str) -> bool:
+    return key.startswith("module:")
+
+
+UNSURE = {
+    "requests": "the requests' URLs match these endpoints only in part",
+    "stores": "the code's reads and writes here are guessed from names",
+}
+
+
+def _part_lines(
+    facts: Facts, owner: Mapping[str, str], *, inner: bool = False, limit: int = MAX_LINES
+) -> list[SpecEdge]:
+    """The modules' lines between the nodes ``owner`` puts them in, joined and counted (the
+    graph's); a line whose strongest relation is unsure (under :data:`MIN_CONF`) is inferred,
+    and says why. ``inner``: only the lines of an open part's modules."""
     joined: dict[tuple[str, str], Line] = {}
     for line in facts.lines:
         src, dst = owner.get(line.src), owner.get(line.dst)
         if src is None or dst is None or src == dst:
             continue
+        if inner and not (_is_inner(src) or _is_inner(dst)):
+            continue
         held = joined.get((src, dst))
         if held is None:
             held = joined[(src, dst)] = Line(src, dst, Counter(), 0.0)
-        held.types += line.types
-        held.confidence = max(held.confidence, line.confidence)
-        held.pairs += line.pairs
-        for pair, where in line.seen.items():
-            held.seen.setdefault(pair, where)
-    ranked = sorted(joined.values(), key=lambda line: -sum(line.types.values()))[:MAX_LINES]
-    return [
-        SpecEdge(
-            line.src, line.dst, line.types.most_common(1)[0][0], _verb(line.types), True,
-            line.confidence, "graph", None, sum(line.types.values()), line.samples(),
-        )
-        for line in ranked
-    ]  # fmt: skip
+        held.join(line)
+    ranked = sorted(joined.values(), key=lambda line: (-sum(line.types.values()), line.src))
+    found: list[SpecEdge] = []
+    for line in ranked[:limit]:
+        relation = line.relation
+        sure = line.sure.get(relation, 0.0) >= MIN_CONF
+        why = None if sure else UNSURE.get(relation, "the code's links here are unsure")
+        found.append(
+            SpecEdge(
+                line.src, line.dst, line.types.most_common(1)[0][0], line.said(), sure,
+                line.confidence, "graph", why, sum(line.types.values()), line.samples(),
+                relation,
+            )
+        )  # fmt: skip
+    return found
 
 
 def _by_part(counts: Mapping[str, int], owner: Mapping[str, str]) -> Counter[str]:
@@ -688,9 +1049,13 @@ def _by_part(counts: Mapping[str, int], owner: Mapping[str, str]) -> Counter[str
     return found
 
 
-def _outside_parts(facts: Facts, owner: Mapping[str, str]) -> tuple[list[SpecNode], list[SpecEdge]]:
+def _outside_parts(
+    facts: Facts, owner: Mapping[str, str], *, inner: bool = False
+) -> tuple[list[SpecNode], list[SpecEdge]]:
     """The outside systems the components import, and the database their tables are in: the
-    one the code has a driver for, else one by that name."""
+    one the code has a driver for, else one by that name. Where a part holds the tables (its
+    schema), the code's reads and writes are drawn to it, and it alone to the database: the
+    same access is never drawn twice. ``inner``: only an open part's modules' lines to them."""
     databases = [o for o in facts.outside if o.kind == "database"]
     tables_in = databases[0].id if len(databases) == 1 else None
     shown = list(facts.outside)
@@ -699,19 +1064,67 @@ def _outside_parts(facts: Facts, owner: Mapping[str, str]) -> tuple[list[SpecNod
         shown.append(Outside(tables_in, "Database", "database", {}))
     nodes: list[SpecNode] = []
     edges: list[SpecEdge] = []
+    holders = _by_part(facts.tables, owner)
+    shown = _gathered(shown, tables_in)
     for outside in shown:
         users = _by_part(outside.users, owner)
         reads = _by_part(facts.data_users, owner) if outside.id == tables_in else Counter[str]()
-        if not users and not reads:
+        kept = holders if outside.id == tables_in else Counter[str]()
+        if kept:
+            reads = Counter[str]()
+        if not users and not reads and not kept:
             continue
-        nodes.append(SpecNode(outside.id, outside.name, "outside", outside.kind, None, 0, 0))
-        for part in sorted(set(users) | set(reads)):
+        nodes.append(
+            SpecNode(
+                outside.id, outside.name, "outside", outside.kind, None, 0, 0, note=outside.note
+            )
+        )
+        for part, count in sorted(kept.items()):
+            if inner and not _is_inner(part):
+                continue
+            said = f"stores its {count} tables" if count > 1 else "stores its table"
+            edges.append(
+                SpecEdge(
+                    part, outside.id, "maps_to", said, True, 1.0, "graph", None, relation="stores"
+                )
+            )
+        for part in sorted((set(users) | set(reads)) - set(kept)):  # a holder's line is said
+            if inner and not _is_inner(part):
+                continue
             if reads[part]:
-                kind, said = "reads", f"{reads[part]} reads and writes"
+                kind, said, relation = "reads", f"{reads[part]} reads and writes", "stores"
             else:
-                kind, said = "imports", f"{users[part]} imports" if users[part] > 1 else "imports"
-            edges.append(SpecEdge(part, outside.id, kind, said, True, 1.0, "graph", None))
+                kind, relation = "imports", "uses"
+                said = f"{users[part]} imports" if users[part] > 1 else "imports"
+            edges.append(
+                SpecEdge(part, outside.id, kind, said, True, 1.0, "graph", None, relation=relation)
+            )
     return nodes, edges
+
+
+MIN_GATHERED = 3  # outside systems of a kind drawn as one box ("4 databases")
+
+
+def _gathered(shown: Sequence[Outside], tables_in: str | None) -> list[Outside]:
+    """``shown`` with :data:`MIN_GATHERED` or more of a kind as one (a query tool's drivers:
+    PostgreSQL, SQLite, MongoDB, MySQL as "4 databases", each named under it); the database
+    holding the app's tables stays its own."""
+    kinds = Counter(o.kind for o in shown if o.id != tables_in)
+    out: list[Outside] = []
+    gathered: dict[str, list[Outside]] = {}
+    for outside in shown:
+        if outside.id != tables_in and kinds[outside.kind] >= MIN_GATHERED:
+            gathered.setdefault(outside.kind, []).append(outside)
+        else:
+            out.append(outside)
+    for kind, held in gathered.items():
+        users: Counter[str] = Counter()
+        for outside in held:
+            users.update(outside.users)
+        names = ", ".join(o.name for o in held)
+        said = f"{len(held)} {kind}s" if not kind.endswith("s") else f"{len(held)} {kind}"
+        out.append(Outside(f"outside:{_slug(kind)}-all", said, kind, dict(users), names))
+    return out
 
 
 def _entries(nodes: Sequence[SpecNode], edges: Sequence[SpecEdge], layer: str) -> list[str]:
@@ -729,9 +1142,12 @@ def _entries(nodes: Sequence[SpecNode], edges: Sequence[SpecEdge], layer: str) -
 def _people(
     nodes: Sequence[SpecNode], edges: Sequence[SpecEdge]
 ) -> tuple[SpecNode | None, list[SpecEdge]]:
-    """Who uses the system, above it: people its frontend's entries (an inferred line, saying
-    why), or clients its API with none."""
+    """Who uses the system, above it: people its frontend's entries, those requesting the API
+    when some do (an inferred line, saying why), or clients its API with none."""
     fronts = _entries(nodes, edges, "frontend")
+    # Of several, the apps that call the API (not an email template package or a docs site).
+    calling = [f for f in fronts if any(e.src == f and e.relation == "requests" for e in edges)]
+    fronts = calling or fronts
     targets = fronts or _entries(nodes, edges, "api")
     if not targets:
         return None, []
@@ -742,7 +1158,9 @@ def _people(
         "people use the app through its pages" if fronts else "clients call its endpoints over HTTP"
     )
     verb = "uses" if fronts else "calls"
-    return actor, [SpecEdge(actor.id, t, None, verb, False, None, None, why) for t in targets]
+    return actor, [
+        SpecEdge(actor.id, t, None, verb, False, None, None, why, relation="uses") for t in targets
+    ]
 
 
 def spec_of(
@@ -756,9 +1174,13 @@ def spec_of(
     edges = _part_lines(facts, owner)
     outside, used = _outside_parts(facts, owner)
     actor, reach = _people(nodes, edges)
+    # Each part's modules, and their lines, drawn when it is opened.
+    modules, inner = _modules(facts, components, owner)
+    inside = _part_lines(facts, inner, inner=True, limit=MAX_INNER_LINES)
+    _, used_inside = _outside_parts(facts, inner, inner=True)
     return DiagramSpec(
-        title, "architecture", [*([actor] if actor else []), *nodes, *outside],
-        [*reach, *edges, *used], summary=summary,
+        title, "architecture", [*([actor] if actor else []), *nodes, *modules, *outside],
+        [*reach, *edges, *used, *inside, *used_inside], summary=summary,
     )  # fmt: skip
 
 
@@ -820,6 +1242,7 @@ def flow_prompt() -> str:
 def render_flow(spec: DiagramSpec) -> str:
     """What the model is shown to explain the system: its parts and its lines with the code's
     own edges behind them."""
+    spec = spec.top()
     out = [f"System: {spec.summary or spec.title}", "", "Parts (id: name [role] what it does):"]
     for node in spec.nodes:
         held = [m.name for m in node.members if m.kind != "module"][:10]
@@ -836,7 +1259,7 @@ def render_flow(spec: DiagramSpec) -> str:
 def explain(spec: DiagramSpec, draft: FlowDraft) -> tuple[DiagramSpec, list[str]]:
     """``spec`` with the model's labels on its lines and its walkthrough, checked: a line or a
     step that isn't one of the spec's is left out, and said."""
-    lines = {(e.src, e.dst) for e in spec.edges}
+    lines = {(e.src, e.dst) for e in spec.top().edges}
     problems: list[str] = []
     labels: dict[tuple[str, str], str] = {}
     for raw in draft.lines:

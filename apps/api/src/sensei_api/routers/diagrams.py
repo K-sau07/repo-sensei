@@ -176,7 +176,9 @@ def code_link(org: str, repo: str, sha: str) -> Any:
 
 
 def summary_of(found: Diagram) -> DiagramSummary:
-    spec = found.spec
+    """A diagram's line in the list: its boxes and lines as drawn closed (an architecture's
+    modules, inside its parts, aren't counted)."""
+    spec = DiagramSpec.from_json(found.spec).top()
     return DiagramSummary(
         id=found.id,
         title=found.title,
@@ -184,8 +186,8 @@ def summary_of(found: Diagram) -> DiagramSummary:
         source=found.source,
         commit_sha=found.commit_sha,
         verified_ratio=found.verified_ratio,
-        nodes=len(spec.get("nodes", [])),
-        edges=len(spec.get("edges", [])),
+        nodes=len(spec.nodes),
+        edges=len(spec.edges),
         created_by=found.created_by,
         shared=found.share_token_hash is not None,
         created_at=found.created_at,

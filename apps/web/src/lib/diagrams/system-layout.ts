@@ -9,6 +9,10 @@
  * A whole app's spec says each part's row (its layer: actor, frontend, api, service, worker,
  * data, other, outside); a flow's code nodes are placed by their trace layer (a component in
  * the frontend, a handler in the API, a table in the data row).
+ *
+ * An open part (6.7) is a box holding its modules, laid out with the rest (ELK's hierarchy
+ * included), the lines into a module routed to it inside the part; the rows stay one graph, so a
+ * part no line reaches is still in its own row, never beside the others in a row of its own.
  */
 import type { ElkNode } from "elkjs/lib/elk-api";
 
@@ -61,8 +65,14 @@ export const BOX_WIDTH = 224;
 export const BOX_HEIGHT = 76;
 export const STORE_WIDTH = 168;
 export const STORE_HEIGHT = 96;
+export const MODULE_WIDTH = 196;
+export const MODULE_HEIGHT = 60;
+/** An open part's room round its modules: its name and icon above them. */
+export const GROUP_TOP = 56;
+export const GROUP_SIDE = 20;
 
 export function sizeOf(node: SpecNode): { width: number; height: number } {
+  if (node.kind === "module") return { width: MODULE_WIDTH, height: MODULE_HEIGHT };
   return isStore(node)
     ? { width: STORE_WIDTH, height: STORE_HEIGHT }
     : { width: BOX_WIDTH, height: BOX_HEIGHT };
@@ -75,8 +85,10 @@ export interface SystemRow {
 }
 
 export interface PlacedSystem {
-  /** Each box's top-left corner. */
+  /** Each box's top-left corner (a module's in its part). */
   at: Record<string, Placed>;
+  /** Each open part's size, as its modules make it. */
+  sizes: Record<string, { width: number; height: number }>;
   /** Each line's points, start to end (by the line's index), as ELK routed it. */
   routes: Record<string, Placed[]>;
   rows: SystemRow[];
@@ -84,9 +96,15 @@ export interface PlacedSystem {
   left: number;
 }
 
-/** The layout's input: a partition per row, in the rows' order. */
+/** The layout's input: a partition per row, in the rows' order; an open part holding its
+ * modules (the spec's nodes with it as their ``parent``). */
 export function systemGraph(spec: Spec, edges: readonly SpecEdge[]): ElkNode {
   const index = (node: SpecNode) => ROWS.findIndex((r) => r.row === rowOf(node).row);
+  const inside = new Map<string, SpecNode[]>();
+  for (const node of spec.nodes) {
+    if (node.parent) inside.set(node.parent, [...(inside.get(node.parent) ?? []), node]);
+  }
+  const known = new Set(spec.nodes.map((n) => n.id));
   return {
     id: "root",
     layoutOptions: {
@@ -94,6 +112,11 @@ export function systemGraph(spec: Spec, edges: readonly SpecEdge[]): ElkNode {
       "elk.direction": "DOWN",
       "elk.partitioning.activate": "true",
       "elk.edgeRouting": "ORTHOGONAL",
+      "elk.hierarchyHandling": "INCLUDE_CHILDREN",
+      // One graph: a part no line reaches stays in its row (laid out apart, ELK would pack it
+      // beside the rest, with rows of its own).
+      "elk.separateConnectedComponents": "false",
+      "elk.json.edgeCoords": "ROOT",
       "elk.layered.spacing.nodeNodeBetweenLayers": "72",
       "elk.spacing.nodeNode": "48",
       "elk.spacing.edgeNode": "28",
@@ -103,13 +126,29 @@ export function systemGraph(spec: Spec, edges: readonly SpecEdge[]): ElkNode {
       "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
       "elk.randomSeed": "7",
     },
-    children: spec.nodes.map((node) => ({
-      id: node.id,
-      ...sizeOf(node),
-      layoutOptions: { "elk.partitioning.partition": String(index(node)) },
-    })),
+    children: spec.nodes
+      .filter((node) => !node.parent)
+      .map((node) => {
+        const partition = { "elk.partitioning.partition": String(index(node)) };
+        const held = inside.get(node.id);
+        if (!held?.length) return { id: node.id, ...sizeOf(node), layoutOptions: partition };
+        return {
+          id: node.id,
+          layoutOptions: {
+            ...partition,
+            "elk.padding": `[top=${String(GROUP_TOP)},left=${String(GROUP_SIDE)},bottom=${String(GROUP_SIDE)},right=${String(GROUP_SIDE)}]`,
+            "elk.spacing.nodeNode": "28",
+            "elk.layered.spacing.nodeNodeBetweenLayers": "44",
+          },
+          children: held.map((child) => ({
+            id: child.id,
+            ...sizeOf(child),
+            layoutOptions: partition,
+          })),
+        };
+      }),
     edges: edges.flatMap((edge, i) =>
-      edge.from === edge.to
+      edge.from === edge.to || !known.has(edge.from) || !known.has(edge.to)
         ? []
         : [{ id: `e${String(i)}`, sources: [edge.from], targets: [edge.to] }],
     ),
@@ -119,7 +158,14 @@ export function systemGraph(spec: Spec, edges: readonly SpecEdge[]): ElkNode {
 /** The laid-out graph as the canvas draws it: boxes, lines' points, and each row's band. */
 export function placedSystem(spec: Spec, laid: ElkNode): PlacedSystem {
   const at: Record<string, Placed> = {};
-  for (const child of laid.children ?? []) at[child.id] = { x: child.x ?? 0, y: child.y ?? 0 };
+  const sizes: Record<string, { width: number; height: number }> = {};
+  for (const child of laid.children ?? []) {
+    at[child.id] = { x: child.x ?? 0, y: child.y ?? 0 };
+    if (child.children?.length) {
+      sizes[child.id] = { width: child.width ?? 0, height: child.height ?? 0 };
+      for (const inner of child.children) at[inner.id] = { x: inner.x ?? 0, y: inner.y ?? 0 };
+    }
+  }
   const routes: Record<string, Placed[]> = {};
   for (const edge of laid.edges ?? []) {
     const section = edge.sections?.[0];
@@ -130,8 +176,8 @@ export function placedSystem(spec: Spec, laid: ElkNode): PlacedSystem {
   let left = Infinity;
   for (const node of spec.nodes) {
     const place = at[node.id];
-    if (!place) continue;
-    const { height } = sizeOf(node);
+    if (!place || node.parent) continue;
+    const { height } = sizes[node.id] ?? sizeOf(node);
     left = Math.min(left, place.x);
     const row = rowOf(node);
     const held = rows.get(row.row);
@@ -141,6 +187,7 @@ export function placedSystem(spec: Spec, laid: ElkNode): PlacedSystem {
   }
   return {
     at,
+    sizes,
     routes,
     rows: ROWS.flatMap((r) => rows.get(r.row) ?? []),
     left: Number.isFinite(left) ? left : 0,

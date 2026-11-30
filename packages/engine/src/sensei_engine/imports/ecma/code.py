@@ -6,9 +6,12 @@ A called name is bound in this order (engine §11.2's tiers):
 
 1. **Scope and import table** (``import_resolved``, 0.9): a definition around the call or at the
    top of the file (``helper()``, a nested ``onSubmit()``); an imported name, through barrels; a
-   name in a namespace import (``api.listItems()``); a static member of a class, or a method of an
-   object literal, defined here or imported (``Store.create()``, ``api.list()`` for
-   ``const api = { list() {} }``).
+   name in a namespace import (``api.listItems()``); a static member of a class, a method of an
+   object literal or a function's own (``Store.load = () => ...``), defined here or imported
+   (``Store.create()``, ``api.list()`` for ``const api = { list() {} }``); a member that is
+   another name (``api.disable()`` for ``const api = { disable }``), or that a mixin gives
+   (``Store.save()`` after ``Object.assign(Store, api)``: ``api.save``). An instance method is
+   not ``Cls.m``: ``Cls.m()`` in it is the static ``m`` or the mixin's.
 2. **The receiver's type** (``receiver_heuristic``, 0.7): ``this.m()`` is the enclosing class's
    ``m``.
 3. **The name alone**, only for a method on a receiver of unknown type (``item.archive()``): the
@@ -22,7 +25,10 @@ local variable: no edge. A name imported from a package goes to its ``external_s
 
 Edges, from the definition the call is made in (the module's key at the top of a file):
 
-- ``CALLS``; a call of a hook (``use`` + a capital) is ``USES_HOOK`` instead;
+- ``CALLS``; a call of a hook (``use`` + a capital) is ``USES_HOOK`` instead; a member handed
+  on rather than called (``then(api.save)``, ``cond ? api.save : api.create``,
+  ``onClick={api.save}``, ``item.save.bind(item)``) is bound the same way (by name only when
+  bound) and called at :data:`REFERENCE_SHARE` of the confidence;
 - ``RENDERS``: a JSX element (``<Button>``, ``<Layout.Main>``) to its component;
 - ``REFERENCES``: a prop given a function (``onClick={handleClick}``, ``{this.renderRow}``);
 - in a test block (``it("…")``, ``test("…")``): a ``test`` node
@@ -37,7 +43,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cache
 from importlib import resources
@@ -46,13 +52,17 @@ from sensei_core.models import EdgeType, NodeKind, Provenance
 from sensei_engine.graph.confidence import confidence_of
 from sensei_engine.graph.project import Definition, Project
 from sensei_engine.graph.writer import GraphEdge, GraphNode
-from sensei_engine.imports.ecma.calls import CallFact, FileCode, JsxFact
+from sensei_engine.imports.ecma.calls import CallFact, FileCode, JsxFact, ReferenceFact
 from sensei_engine.imports.ecma.statements import DEFAULT
 from sensei_engine.imports.ecma.table import ImportBinding, ImportTables, TargetKind
 from sensei_engine.symbols.keys import escape
 
 MAX_CANDIDATES = 5  # name_ambiguous fans out to at most this many definitions
 TESTS_CONFIDENCE = 0.7
+# A member handed on (passed, picked, bound) is called by what it is handed to, maybe: its edge
+# is that much less sure than a call's.
+REFERENCE_SHARE = 0.8
+MAX_MEMBER_HOPS = 8  # aliases and mixins followed for one member (cycles stop it)
 _HOOK = re.compile(r"^use[A-Z0-9]")
 _CALLABLE_KINDS = frozenset({"function", "method", "component", "hook"})
 
@@ -90,23 +100,38 @@ class CodeStats:
 class CodeResolver:
     """Binds the names a project's files call and render (see the module)."""
 
-    def __init__(self, project: Project, tables: ImportTables) -> None:
+    def __init__(
+        self, project: Project, tables: ImportTables, code: Mapping[str, FileCode] | None = None
+    ) -> None:
         self.project = project
         self.tables = tables
         self._keys: dict[str, frozenset[str]] = {}
         self._kinds: dict[str, str] = {}
+        self._modules: dict[str, str] = {}
         methods: dict[str, list[str]] = {}
         for path in tables.files:
             definitions: Iterable[Definition] = project.definitions.get(path, ())
             self._keys[path] = frozenset(d.symbol_key for d in definitions)
             for d in project.definitions.get(path, ()):
                 self._kinds[d.symbol_key] = d.kind
+                if d.kind == "module":
+                    self._modules[path] = d.symbol_key
                 if d.kind == "method" and d.symbol_key.removesuffix(
                     f"{escape(d.name)}()."
                 ).endswith("#"):  # a class's, not an object literal's (a mock's)
                     methods.setdefault(d.name, []).append(d.symbol_key)
         self._methods = methods
         self._tables: dict[str, dict[str, ImportBinding]] = {}
+        # What each file's code says of its objects' members (see FileCode).
+        self._statics: dict[str, frozenset[str]] = {}
+        self._aliases: dict[str, dict[tuple[str, str], str]] = {}
+        self._mixins: dict[str, dict[str, list[str]]] = {}
+        for path, facts in (code or {}).items():
+            self._statics[path] = facts.statics
+            self._aliases[path] = {(a.owner, a.member): a.value for a in facts.aliases}
+            mixins = self._mixins[path] = {}
+            for mixin in facts.mixins:
+                mixins.setdefault(mixin.target, []).extend(mixin.sources)
 
     def table(self, path: str) -> dict[str, ImportBinding]:
         found = self._tables.get(path)
@@ -165,12 +190,14 @@ class CodeResolver:
                 return None
         return None
 
-    def _through(self, path: str, caller: str, receiver: str, name: str) -> Meaning | None:
+    def _through(
+        self, path: str, caller: str, receiver: str, name: str, depth: int = 0
+    ) -> Meaning | None:
         """``ns.f`` through a namespace import, ``Cls.f`` on a class defined or imported."""
         binding = self.table(path).get(receiver)
         if binding is None:
             local = self._in_scope(path, caller, receiver, new=True)
-            return self._static(path, local, name) if local is not None else None
+            return self._static(path, local, name, depth) if local is not None else None
         target = binding.target
         if target.kind is TargetKind.MODULE and target.path:
             found = self.tables.export_of(target.path, name)
@@ -180,18 +207,55 @@ class CodeResolver:
             member = name if target.name in (None, DEFAULT) else f"{target.name}.{name}"
             return _external(target.package, member)
         if target.kind is TargetKind.SYMBOL and target.symbol_key and target.path:
-            return self._static(target.path, target.symbol_key, name)
+            return self._static(target.path, target.symbol_key, name, depth)
         return None
 
-    def _static(self, path: str, owner: str, name: str) -> Meaning | None:
-        """``owner.name()``: a class's static method, or an object literal's method
-        (``const api = { list() {} }`` keys ``api.list().``)."""
-        if not owner.endswith(("#", ".")) or owner.endswith("()."):
+    def _static(self, path: str, owner: str, name: str, depth: int = 0) -> Meaning | None:
+        """``owner.name()``: a class's static method (not one of its instances': a class is
+        given those by a mixin), an object literal's method (``const api = { list() {} }`` keys
+        ``api.list().``), a function's own (``Store.load = () => ...`` keys
+        ``Store#load().``); else the name the member is (``const api = { disable }``), or the
+        member of what the owner is given members by (``Object.assign(Store, api)``)."""
+        if owner.endswith("()."):
+            holder, own = f"{owner.removesuffix('().')}#", True
+        elif owner.endswith("#"):
+            holder, own = owner, self._kinds.get(owner) != "module"  # not a TS namespace's
+        elif owner.endswith("."):
+            holder, own = owner, False
+        else:
             return None
-        key = f"{owner}{escape(name)}()."
-        if key in self._keys.get(path, frozenset()):
+        key = f"{holder}{escape(name)}()."
+        statics = self._statics.get(path)
+        if key in self._keys.get(path, frozenset()) and (
+            not own or statics is None or key in statics
+        ):
             return Meaning(key, Provenance.IMPORT_RESOLVED)
+        module = self._modules.get(path)
+        if depth >= MAX_MEMBER_HOPS or module is None:
+            return None
+        return self._given(path, module, owner, name, depth + 1)
+
+    def _given(self, path: str, module: str, owner: str, name: str, depth: int) -> Meaning | None:
+        """``owner.name`` as another name (an alias), else as a mixin's member."""
+        value = self._aliases.get(path, {}).get((owner, name))
+        if value is not None:
+            found = self._named(path, module, value, depth)
+            if found is not None and self._kinds.get(found.key) in _CALLABLE_KINDS:
+                return found
+        for source in self._mixins.get(path, {}).get(owner, ()):
+            found = self._named(path, module, f"{source}.{name}", depth)
+            if found is not None and found.external is None:
+                return found
         return None
+
+    def _named(self, path: str, caller: str, value: str, depth: int = 0) -> Meaning | None:
+        """What a name, or a member of one (``api.save``), means in ``caller``."""
+        receiver, _, name = value.rpartition(".")
+        if not receiver:
+            return self.plain(path, caller, name)
+        if "." in receiver:
+            return None
+        return self._through(path, caller, receiver, name, depth)
 
     def by_name_all(self, name: str) -> list[Meaning]:
         if name in builtin_methods():
@@ -242,6 +306,27 @@ class CodeResolver:
         if found is None or found.external is not None:
             return None
         return found if self._kinds.get(found.key) in _CALLABLE_KINDS else None
+
+    def reference(self, path: str, fact: ReferenceFact) -> list[Meaning]:
+        """What a member taken as a value is (``cond ? api.save : api.create``): bound as a
+        call of it would be, a receiver of unknown type guessed by name only when it is bound
+        (``item.save.bind(item)``: a method surely)."""
+        receiver, _, name = fact.value.rpartition(".")
+        if receiver == "this":
+            found = self._this(path, fact.caller, name)
+        elif "." not in receiver:
+            found = self._through(path, fact.caller, receiver, name)
+        else:
+            found = None
+        if found is not None:
+            callable_ = found.external is None and self._kinds.get(found.key) in _CALLABLE_KINDS
+            return [found] if callable_ else []
+        head = receiver.split(".", 1)[0]
+        if not fact.bound or receiver == "this":
+            return []
+        if head != "this" and self._bound(path, fact.caller, head):
+            return []
+        return self.by_name_all(name)
 
     def kind(self, key: str) -> str | None:
         return self._kinds.get(key)
@@ -296,7 +381,15 @@ def code_edges(
             owner=path,
         )
 
-    def add(src: str, meaning: Meaning, type_: EdgeType, line: int, test: int | None) -> None:
+    def add(
+        src: str,
+        meaning: Meaning,
+        type_: EdgeType,
+        line: int,
+        test: int | None,
+        *,
+        share: float = 1.0,
+    ) -> None:
         if test is not None and meaning.external is not None:
             return  # a test calling a package (expect, render): not what it tests
         if meaning.external is not None:
@@ -317,9 +410,8 @@ def code_edges(
                 )
             )
         else:
-            edges.append(
-                _edge(src, meaning, type_, path=path, line=line, confidence=meaning.confidence)
-            )
+            confidence = meaning.confidence * share
+            edges.append(_edge(src, meaning, type_, path=path, line=line, confidence=confidence))
 
     for fact in code.calls:
         stats.calls += 1
@@ -336,6 +428,17 @@ def code_edges(
         meaning = resolver.callback(path, callback.caller, callback.value)
         if meaning is not None:
             add(callback.caller, meaning, EdgeType.REFERENCES, callback.line, None)
+    for reference in code.references:
+        stats.calls += 1
+        for meaning in resolver.reference(path, reference):
+            add(
+                reference.caller,
+                meaning,
+                EdgeType.CALLS,
+                reference.line,
+                None,
+                share=REFERENCE_SHARE,
+            )
     return edges
 
 

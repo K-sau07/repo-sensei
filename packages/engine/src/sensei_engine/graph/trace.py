@@ -186,12 +186,15 @@ class _Index:
                 self.inherits_into[b].append((a, edge))
             elif edge.type is EdgeType.MAPS_TO:
                 self.into[b].append((a, edge))  # only to find a table's model
-        # A callable's nested callables: the keys under its own ("f()." → "f().g().").
+        # A callable's nested callables: the keys under its own ("f()." → "f().g()."); a class
+        # component's are its methods (rendering it runs them: "List#" → "List#render().").
         keys = sorted(range(len(graph.nodes)), key=lambda i: graph.nodes[i].symbol_key)
         ordered = [graph.nodes[i].symbol_key for i in keys]
         self.nested: dict[int, list[int]] = {}
         for i, node in enumerate(graph.nodes):
-            if node.kind not in CALLABLE_KINDS or not node.symbol_key.endswith(")."):
+            if node.kind not in CALLABLE_KINDS or not node.symbol_key.endswith(
+                (").", "#") if node.kind == NodeKind.COMPONENT.value else ")."
+            ):
                 continue
             start = bisect.bisect_right(ordered, node.symbol_key)
             inner: list[int] = []
@@ -363,6 +366,36 @@ def _steps(index: _Index, here: int, min_conf: float) -> list[_Step]:
     if not steps:
         steps = [s for s in _override(index, here) if s.edge.confidence >= min_conf]
     return steps
+
+
+ACCESS_EDGES = frozenset({EdgeType.READS, EdgeType.WRITES})
+
+
+def _as_called(
+    index: _Index, here: int, into: Edge | None, steps: list[_Step], min_conf: float
+) -> list[_Step]:
+    """The steps on from what a call reached, a table each by the access evidenced at that very
+    call when there is one: a repository called for an inherited method reads its table where
+    the call is a ``findAll`` and writes it where it is a ``save`` (3.26), whatever it does
+    elsewhere (:func:`_steps` takes a node's surest access, a write over a read)."""
+    if into is None or into.type is not EdgeType.CALLS or into.evidence_path is None:
+        return steps
+    site = (into.evidence_path, into.evidence_line)
+    at_call = {
+        there: edge
+        for there, edge in index.out[here]
+        if edge.type in ACCESS_EDGES
+        and (edge.evidence_path, edge.evidence_line) == site
+        and edge.confidence >= min_conf
+    }
+    if not at_call:
+        return steps
+    return [
+        replace(s, edge=at_call[s.there], edge_type=at_call[s.there].type)
+        if s.there in at_call and s.edge.type in ACCESS_EDGES
+        else s
+        for s in steps
+    ]
 
 
 def _writes_over(edge: Edge, held: Edge) -> bool:
@@ -618,9 +651,23 @@ def _score(
         _detours(hops),
         -_affinity(hops, feature),
         -confidence,
+        -_as_requested(hops),
         -layers,
         len(hops),
     )
+
+
+def _as_requested(hops: Sequence[TraceHop]) -> int:
+    """1 when a path that went through a request changing data (``POST``, ``PUT``, ``PATCH``,
+    ``DELETE``) ends writing its table: of two as sure ways from its handler, the user saved
+    rather than the role looked up on the way (3.26). 0 otherwise: a read is no worse a way to
+    end for a request that only reads."""
+    if not hops or hops[-1].edge_type is not EdgeType.WRITES:
+        return 0
+    for hop in reversed(hops):
+        if hop.node.kind in REQUEST_KINDS:
+            return int(hop.node.name.partition(" ")[0].upper() != "GET")
+    return 0
 
 
 def _detours(hops: Sequence[TraceHop]) -> int:
@@ -706,7 +753,12 @@ def trace_feature(
         grown: list[_Partial] = []
         for partial in beam:
             here = partial.nodes[-1]
-            steps = [s for s in _steps(index, here, min_conf) if s.there not in partial.nodes]
+            steps = [
+                s
+                for s in _steps(index, here, min_conf)
+                if s.there not in partial.nodes and _from_path(index, partial.nodes, here, s.there)
+            ]
+            steps = _as_called(index, here, partial.hops[-1].edge, steps, min_conf)
             words = _path_words(partial.hops, wanted)
             steps.sort(
                 key=lambda s: (
@@ -752,6 +804,23 @@ def trace_feature(
         every = [path for found in ups.values() for path in found]
         return TraceResult(entries, goal_node, _returning(index, _best_up(every, wanted)))
     return TraceResult(entries, goal_node, _returning(index, _joined(downs, ups)))
+
+
+def _from_path(index: _Index, path: Sequence[int], here: int, there: int) -> bool:
+    """Whether a step to a request may be taken: a request made through wrappers hangs on the
+    one making its address (``useApi``) but is its call site's (``get(`/books/${id}`)`` in
+    ``useBook``), so past the entry it is taken only on a way through code holding that call
+    site (from ``BookPage`` through ``useBook``, not through ``ShelfPage``'s hook)."""
+    nodes = index.graph.nodes
+    node = nodes[there]
+    if node.kind != NodeKind.HTTP_CLIENT_CALL or node.path is None or len(path) <= 1:
+        return True
+
+    def holds(i: int) -> bool:
+        n = nodes[i]
+        return n.path == node.path and n.start_line <= node.start_line <= n.end_line
+
+    return any(holds(i) for i in path)
 
 
 def _wanted(entries: Sequence[Node], feature: str | None, searched: str | None) -> _Feature:
@@ -826,6 +895,7 @@ def _best(paths: Sequence[TracePath], feature: _Feature) -> list[TracePath]:
             _detours(p.hops),
             -_affinity(p.hops, feature),
             -p.confidence,
+            -_as_requested(p.hops),
             -len(p.layers),
             len(p.hops),
             [h.node.symbol_key for h in p.hops],

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import tarfile
 from collections.abc import Sequence
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from typing import cast
@@ -441,6 +442,31 @@ def test_a_functions_nested_functions_edges_are_its_own() -> None:
     assert edge.evidence_line == 9
 
 
+def test_a_class_components_methods_edges_are_its_own() -> None:
+    """A class component's handler (``Panel#submit().``) calls the client: rendering the
+    component reaches it; a plain class's methods stay their own."""
+    panel = _node("jsx p.jsx/Panel#", NodeKind.COMPONENT, path="p.jsx")
+    submit = _node("jsx p.jsx/Panel#submit().", NodeKind.METHOD, path="p.jsx")
+    store = _node("jsx p.jsx/Store#", NodeKind.CLASS, path="p.jsx")
+    load = _node("jsx p.jsx/Store#load().", NodeKind.METHOD, path="p.jsx")
+    graph = _graph(
+        [PAGE, panel, submit, store, load, CALL],
+        [
+            (PAGE.symbol_key, panel.symbol_key, _edge(EdgeType.RENDERS)),
+            (submit.symbol_key, CALL.symbol_key, _edge(EdgeType.ISSUES_REQUEST, 1.0, line=9)),
+            (load.symbol_key, CALL.symbol_key, _edge(EdgeType.ISSUES_REQUEST, 1.0, line=12)),
+        ],
+    )
+    best = trace_feature(graph, PAGE.symbol_key).paths[0]
+    assert [h.node.symbol_key for h in best.hops] == [
+        PAGE.symbol_key, panel.symbol_key, CALL.symbol_key,
+    ]  # fmt: skip
+    [up] = trace_feature(graph, submit.symbol_key, direction="up").paths
+    assert _keys(up)[:2] == [PAGE.symbol_key, panel.symbol_key]
+    [alone] = trace_feature(graph, store.symbol_key).paths
+    assert _keys(alone) == [store.symbol_key]
+
+
 def test_a_handler_reading_its_table_beats_a_detour_for_another_layer() -> None:
     """A handler that reads its table itself is surer than a path on through a helper (the
     service layer) that writes another table, an audit row's: more layers don't make it the
@@ -461,6 +487,30 @@ def test_a_handler_reading_its_table_beats_a_detour_for_another_layer() -> None:
         ENDPOINT.symbol_key, HANDLER.symbol_key, TABLE.symbol_key,
     ]  # fmt: skip
     assert paths[1].hops[-1].node.symbol_key == audit_table.symbol_key
+
+
+def test_of_two_as_sure_ways_a_request_changing_data_ends_at_its_write() -> None:
+    """A ``POST`` handler that looks a role up and saves a user, each as surely: the path is
+    the one that writes (3.31); a ``GET`` handler shaped the same keeps the order the rest
+    gives (the read, by name), a read being no worse an end for it."""
+    for method, wanted in (("POST", "table b_users"), ("GET", "table a_roles")):
+        endpoint = _endpoint(method, "/accounts")
+        handler = _handler("accounts")
+        lookup = _node("py api.py/a_lookup().", NodeKind.FUNCTION, path="api.py", lane_="svc")
+        save = _node("py api.py/b_save().", NodeKind.FUNCTION, path="api.py", lane_="svc")
+        roles, users = _table("a_roles"), _table("b_users")
+        graph = _graph(
+            [endpoint, handler, lookup, save, roles, users],
+            [
+                (endpoint.symbol_key, handler.symbol_key, _edge(EdgeType.HANDLED_BY, 1.0)),
+                (handler.symbol_key, lookup.symbol_key, _edge(EdgeType.CALLS, line=2)),
+                (handler.symbol_key, save.symbol_key, _edge(EdgeType.CALLS, line=3)),
+                (lookup.symbol_key, roles.symbol_key, _edge(EdgeType.READS, line=5)),
+                (save.symbol_key, users.symbol_key, _edge(EdgeType.WRITES, line=8)),
+            ],
+        )
+        best = trace_feature(graph, endpoint.symbol_key).paths[0]
+        assert best.hops[-1].node.symbol_key == wanted, method
 
 
 def test_a_function_is_as_near_the_table_as_its_nested_functions() -> None:
@@ -734,6 +784,7 @@ def test_the_verb_asked_for_picks_the_request_of_its_method() -> None:
     ``update invoice`` the PATCH's; a page's name says no verb (``InvoiceView`` is a view)."""
     page = _node("ts view.tsx/InvoiceView().", NodeKind.COMPONENT, path="view.tsx", lane_="ui")
     upsert = _node("ts hooks.ts/useUpsertInvoice().", NodeKind.HOOK, path="hooks.ts", lane_="ui")
+    upsert = replace(upsert, end_line=12)  # both requests are made in it
     post_call, patch_call = _request("POST", "/invoices", 4), _request("PATCH", "/invoices/{}", 9)
     create, change = _endpoint("POST", "/api/invoices"), _endpoint("PATCH", "/api/invoices/{id}")
     create_invoice, change_invoice = _handler("create_invoice"), _handler("change_invoice")
@@ -760,3 +811,53 @@ def test_the_verb_asked_for_picks_the_request_of_its_method() -> None:
     assert method("add invoice") == "POST /api/invoices"
     assert method("update invoice") == "PATCH /api/invoices/{id}"
     assert method(None) == "PATCH /api/invoices/{id}"  # the surer; "view" is no verb asked
+
+
+def test_a_request_made_through_a_shared_hook_is_on_the_way_through_its_call_site() -> None:
+    """``useApi`` issues the requests made with it, but ``GET /books/{}`` is made in ``useBook``
+    (its line is in ``useBook``) and ``GET /shelves`` in ``useShelves``: from each page the path
+    goes through ``useApi`` to its own hook's request, never the other one's."""
+
+    def hook(name: str, start: int, end: int) -> Node:
+        key = f"ts hooks.ts/{name}()."
+        return Node(key, NodeKind.HOOK.value, name, name, "hooks.ts", start, end, "", "ui")
+
+    use_api, use_book, use_shelves = (
+        hook("useApi", 1, 3),
+        hook("useBook", 5, 8),
+        hook("useShelves", 10, 13),
+    )
+    book_page = _node("ts book.tsx/BookPage().", NodeKind.COMPONENT, path="book.tsx", lane_="ui")
+    shelf_page = _node(
+        "ts shelf.tsx/ShelfPage().", NodeKind.COMPONENT, path="shelf.tsx", lane_="ui"
+    )
+    book_call, shelf_call = _request("GET", "/books/{}", 6), _request("GET", "/shelves", 11)
+    book, shelves = _endpoint("GET", "/books/{id}"), _endpoint("GET", "/shelves")
+    read_book, list_shelves = _handler("read_book"), _handler("list_shelves")
+    sure = 0.9
+    edges = [
+        (book_page, use_book, _edge(EdgeType.USES_HOOK, sure)),
+        (shelf_page, use_shelves, _edge(EdgeType.USES_HOOK, sure)),
+        (use_book, use_api, _edge(EdgeType.USES_HOOK, sure)),
+        (use_shelves, use_api, _edge(EdgeType.USES_HOOK, sure)),
+        (use_api, book_call, _edge(EdgeType.ISSUES_REQUEST, 1.0)),
+        (use_api, shelf_call, _edge(EdgeType.ISSUES_REQUEST, 1.0)),
+        (book_call, book, _edge(EdgeType.TARGETS, sure)),
+        (shelf_call, shelves, _edge(EdgeType.TARGETS, sure)),
+        (book, read_book, _edge(EdgeType.HANDLED_BY, sure)),
+        (shelves, list_shelves, _edge(EdgeType.HANDLED_BY, sure)),
+        (read_book, _table("book"), _edge(EdgeType.READS, sure)),
+        (list_shelves, _table("shelf"), _edge(EdgeType.READS, sure)),
+    ]
+    nodes = {n.symbol_key: n for edge in edges for n in edge[:2]}
+    graph = _graph(list(nodes.values()), [(a.symbol_key, b.symbol_key, e) for a, b, e in edges])
+    for page, made_in, table in [
+        (book_page, use_book, "book"),
+        (shelf_page, use_shelves, "shelf"),
+    ]:
+        paths = trace_feature(graph, page.symbol_key).paths
+        assert paths
+        for path in paths:
+            names = [h.node.name for h in path.hops]
+            assert names[:3] == [page.name, made_in.name, "useApi"]
+            assert names[-1] == table

@@ -553,19 +553,22 @@ def test_repository_methods_read_and_write(library: JpaGraph) -> None:
 
 def test_the_service_reaches_tables_through_inherited_methods(library: JpaGraph) -> None:
     service = "service/LoanService.java/LoanService#"
-    # loans.save(loan): JpaRepository's own, linked through the receiver's type
-    assert _access(library, _key(f"{service}lend().")) == {
-        ("writes", "book_loan", "receiver_heuristic", 0.7)
-    }
-    # authors.findAll(): CrudRepository's, through the generic base interface
-    assert _access(library, _key(f"{service}writers().")) == {
-        ("reads", "author", "receiver_heuristic", 0.7)
-    }
-    lend = next(e for e in library.edges if e.src == _key(f"{service}lend()."))
-    assert lend.attrs["via"] == "repository.save"
-    assert lend.attrs["repository"] == _key("repository/LoanRepository.java/LoanRepository#")
+    loans = _key("repository/LoanRepository.java/LoanRepository#")
+    authors = _key("repository/AuthorRepository.java/AuthorRepository#")
+    # the callers reach the tables through the repositories (their CALLS edges, the Java
+    # resolver's), not straight: loans.save(loan) is the repository writing its table,
+    # authors.findAll() (CrudRepository's, through the generic base interface) it reading
+    assert _access(library, _key(f"{service}lend().")) == set()
+    assert _access(library, _key(f"{service}writers().")) == set()
+    assert _access(library, loans) == {("writes", "book_loan", "import_resolved", 0.9)}
+    assert _access(library, authors) == {("reads", "author", "import_resolved", 0.9)}
+    save = next(e for e in library.edges if e.src == loans and e.type is EdgeType.WRITES)
+    assert save.attrs["via"] == "repository.save"
+    assert save.attrs["called"] == _key(f"{service}lend().")
+    # at the call: its file and line (a trace on from the call takes the access it is)
     source = FILES[f"{ROOT}/service/LoanService.java"].splitlines()
-    assert lend.evidence_line == next(i for i, t in enumerate(source, 1) if "loans.save" in t)
+    assert save.evidence_path == f"{ROOT}/service/LoanService.java"
+    assert save.evidence_line == next(i for i, t in enumerate(source, 1) if "loans.save" in t)
     # the EntityManager: persist(loan) by the variable's type, find(Author.class), JPQL, SQL
     assert _access(library, _key(f"{service}archive().")) == {
         ("writes", "book_loan", "receiver_heuristic", 0.7),
@@ -818,11 +821,74 @@ def test_the_links_stage_runs_jpa_and_a_trace_reaches_the_tables(tmp_path: Path)
     ]
     result = trace_feature(graph, f"{service}lend().", to="table book_loan")
     best = result.paths[0]
-    assert [hop.node.symbol_key for hop in best.hops] == [f"{service}lend().", "table book_loan"]
+    loans = _key("repository/LoanRepository.java/LoanRepository#")
+    assert [hop.node.symbol_key for hop in best.hops] == [
+        f"{service}lend().",
+        loans,  # save(), inherited: through the repository it is called on
+        "table book_loan",
+    ]
+    assert [hop.edge_type for hop in best.hops[1:]] == [EdgeType.CALLS, EdgeType.WRITES]
     table = best.hops[-1].node
     model = table_model(graph, table)
     assert model is not None
     assert model.symbol_key == _key("domain/BookLoan.java/BookLoan#")
+
+
+def test_a_trace_through_an_inherited_call_reads_or_writes_as_the_call_does() -> None:
+    """A repository called for an inherited method is a hop (3.31): the caller calls it, it
+    reads or writes its table at that call. One repository read by ``findAll`` in one method
+    and written by ``save`` in another: each trace ends with its own call's access, not the
+    repository's surest one (a write) everywhere."""
+    files = {
+        f"{ROOT}/domain/Shelf.java": _entity("Shelf", "    private String label;\n"),
+        f"{ROOT}/repository/ShelfRepository.java": (
+            "package com.example.library.repository;\n\n"
+            "import com.example.library.domain.Shelf;\n"
+            "import org.springframework.data.jpa.repository.JpaRepository;\n\n"
+            "public interface ShelfRepository extends JpaRepository<Shelf, Long> {\n}\n"
+        ),
+        f"{ROOT}/service/ShelfService.java": (
+            "package com.example.library.service;\n\n"
+            "import com.example.library.domain.Shelf;\n"
+            "import com.example.library.repository.ShelfRepository;\n"
+            "import java.util.List;\n\n"
+            "public class ShelfService {\n"
+            "    private final ShelfRepository shelves;\n\n"
+            "    public ShelfService(ShelfRepository shelves) { this.shelves = shelves; }\n\n"
+            "    public List<Shelf> list() { return shelves.findAll(); }\n\n"
+            "    public Shelf add(Shelf shelf) { return shelves.save(shelf); }\n"
+            "}\n"
+        ),
+    }
+    scanned = _scanned(files)
+    linked = jpa.link(scanned)
+    definitions = {
+        path: tuple(
+            Definition(
+                s.symbol_key, s.name, s.qualified_name, s.kind.value, s.start_line, s.end_line
+            )
+            for s in extract_symbols(parse_file(path, content.encode()), "java")
+        )
+        for path, content in files.items()
+    }
+    facts = {f.path: f.java for f in scanned if f.java is not None}
+    code_nodes, code_edges, _ = java.resolve(Project(frozenset(files), {}, definitions), facts)
+    graph = _graph_of(definitions, [*code_nodes, *linked.nodes], [*code_edges, *linked.edges])
+    service = _key("service/ShelfService.java/ShelfService#")
+    repository = _key("repository/ShelfRepository.java/ShelfRepository#")
+    for method, access in (("list", EdgeType.READS), ("add", EdgeType.WRITES)):
+        best = trace_feature(graph, f"{service}{method}().").paths[0]
+        assert [hop.node.symbol_key for hop in best.hops] == [
+            f"{service}{method}().",
+            repository,
+            "table shelf",
+        ]
+        assert [hop.edge_type for hop in best.hops[1:]] == [EdgeType.CALLS, access]
+        # the access is the one at the call the trace came through
+        call, access_edge = best.hops[1].edge, best.hops[2].edge
+        assert call is not None
+        assert access_edge is not None
+        assert access_edge.evidence_line == call.evidence_line
 
 
 # ---------------------------------------------------------------- hardening (3.20 b)

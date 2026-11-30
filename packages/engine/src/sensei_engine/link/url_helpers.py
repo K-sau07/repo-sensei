@@ -28,6 +28,7 @@ from typing import Protocol
 
 HOLE = "{}"
 MAX_DEPTH = 6  # helpers calling helpers
+MARK = "\x00p"  # a calling function's parameter, passed on (http_calls' wrappers): not known
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,7 +197,7 @@ def _truth(value: Value) -> bool | None:
         return False
     if isinstance(value, _Object):
         return True
-    if isinstance(value, str) and "{" not in value:
+    if isinstance(value, str) and "{" not in value and MARK not in value:
         return bool(value)
     return None
 
@@ -245,7 +246,7 @@ def _value(  # noqa: PLR0911, PLR0912 - one case per kind of expression
         case Lookup(table, param):
             key = bound[param] if param < len(bound) else ABSENT
             found = scope.table(path, table)
-            if not isinstance(key, str) or "{" in key or found is None:
+            if not isinstance(key, str) or "{" in key or MARK in key or found is None:
                 raise _Unknown
             where, values = found
             if key not in values:
