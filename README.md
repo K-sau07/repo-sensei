@@ -65,17 +65,19 @@ at a UI entry point, reaches the code that serves it all the way down to the dat
 hand-labelled flows over five open-source full-stack repositories, plus renamed copies and a
 private held-out split. repo-sensei's tracer makes no model calls:
 
-| repository                  | hop recall | exact@3 |
-| --------------------------- | ---------- | ------- |
-| fastapi-template (tuned on) | 0.95       | 1.00    |
-| langflow (tuned on)         | 0.70       | 0.41    |
-| redash                      | 0.23       | 0.00    |
-| umami                       | 0.33       | 0.00    |
-| jhipster-react              | 0.28       | 0.00    |
+| repository                  | hop recall | exact@3 | renamed copy |
+| --------------------------- | ---------- | ------- | ------------ |
+| fastapi-template (tuned on) | 0.95       | 1.00    | 0.70         |
+| langflow (tuned on)         | 0.67       | 0.47    | 0.24         |
+| redash                      | 0.45       | 0.24    | 0.20         |
+| umami                       | 0.75       | 0.00    | 0.18         |
+| jhipster-react              | 0.81       | 0.72    | (none)       |
 
-It finds the paths of the repositories it was developed on nearly whole. On repositories it
-has never seen, it loses the path after a hop or two. That gap is the work ahead, and these
-flows are how it will be measured. Full results, renamed copies and how to reproduce them:
+It finds the paths of the repositories it was developed on nearly whole, and since December
+most of the path on two repositories it was never tuned on (umami, jhipster-react) and about
+half on redash; in November those three were at 0.23 to 0.33. The renamed copies, where every
+project-defined name is changed, still drop to about a fifth: the tracer leans on names to pick
+the right way, and that is the work ahead. These flows are how it will be measured. Full results, renamed copies and how to reproduce them:
 [the dataset's page](https://github.com/K-sau07/crosslayerbench).
 
 ## Trade-offs

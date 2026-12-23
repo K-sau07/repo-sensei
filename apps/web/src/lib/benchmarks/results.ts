@@ -19,7 +19,7 @@ export interface BenchRow {
   layersHit: number;
 }
 
-export const BENCH_RUN = { date: "2026-11-09", engine: "ff84fa2e68b4" } as const;
+export const BENCH_RUN = { date: "2026-12-11", engine: "4a7fa7665b89" } as const;
 export const DATASET_URL = "https://github.com/K-sau07/crosslayerbench";
 export const PUBLIC_FLOWS = 101;
 export const HELD_OUT_FLOWS = 20;
@@ -55,10 +55,10 @@ export const CROSSLAYER_V1: readonly BenchRow[] = [
     stack: "React, FastAPI, SQLModel",
     tuned: true,
     flows: 17,
-    hopRecall: 0.703,
-    hopPrecision: 0.646,
+    hopRecall: 0.668,
+    hopPrecision: 0.602,
     exact: 0.294,
-    exactAt3: 0.412,
+    exactAt3: 0.471,
     layersHit: 0.412,
   },
   {
@@ -67,8 +67,8 @@ export const CROSSLAYER_V1: readonly BenchRow[] = [
     stack: "React, FastAPI, SQLModel",
     tuned: true,
     flows: 17,
-    hopRecall: 0.226,
-    hopPrecision: 0.487,
+    hopRecall: 0.236,
+    hopPrecision: 0.458,
     exact: 0.0,
     exactAt3: 0.0,
     layersHit: 0.0,
@@ -79,11 +79,11 @@ export const CROSSLAYER_V1: readonly BenchRow[] = [
     stack: "React, Flask, SQLAlchemy, RQ",
     tuned: false,
     flows: 25,
-    hopRecall: 0.233,
-    hopPrecision: 0.646,
-    exact: 0.0,
-    exactAt3: 0.0,
-    layersHit: 0.0,
+    hopRecall: 0.45,
+    hopPrecision: 0.54,
+    exact: 0.16,
+    exactAt3: 0.24,
+    layersHit: 0.16,
   },
   {
     repo: "redash",
@@ -91,8 +91,8 @@ export const CROSSLAYER_V1: readonly BenchRow[] = [
     stack: "React, Flask, SQLAlchemy, RQ",
     tuned: false,
     flows: 25,
-    hopRecall: 0.211,
-    hopPrecision: 0.801,
+    hopRecall: 0.203,
+    hopPrecision: 0.593,
     exact: 0.0,
     exactAt3: 0.0,
     layersHit: 0.0,
@@ -103,11 +103,11 @@ export const CROSSLAYER_V1: readonly BenchRow[] = [
     stack: "Next.js, Prisma",
     tuned: false,
     flows: 26,
-    hopRecall: 0.325,
-    hopPrecision: 0.568,
+    hopRecall: 0.748,
+    hopPrecision: 0.681,
     exact: 0.0,
     exactAt3: 0.0,
-    layersHit: 0.0,
+    layersHit: 0.423,
   },
   {
     repo: "umami",
@@ -127,10 +127,10 @@ export const CROSSLAYER_V1: readonly BenchRow[] = [
     stack: "React, Redux, Spring Boot, JPA",
     tuned: false,
     flows: 25,
-    hopRecall: 0.276,
-    hopPrecision: 0.653,
-    exact: 0.0,
-    exactAt3: 0.0,
-    layersHit: 0.0,
+    hopRecall: 0.807,
+    hopPrecision: 0.813,
+    exact: 0.6,
+    exactAt3: 0.72,
+    layersHit: 0.68,
   },
 ];

@@ -111,18 +111,21 @@ export default function BenchmarksPage() {
           <strong>Repositories it was tuned on:</strong> it finds their paths nearly whole.
         </li>
         <li>
-          <strong>Repositories it has never seen</strong> (redash, umami, jhipster): it reaches the
-          first hop or two, then loses the path. Typical breaks are:
+          <strong>Repositories it has never seen</strong> (redash, umami, jhipster): it finds most
+          of the path on umami and jhipster and about half of it on redash. In November it reached
+          only the first hop or two on all three, broken by:
           <ul>
             <li>an API helper that builds URLs at run time;</li>
             <li>Next.js handlers found by their file&apos;s place in the tree;</li>
             <li>Flask-RESTful resources registered as plain statements;</li>
             <li>Redux thunks.</li>
           </ul>
+          Each of these is now followed. What is left on redash is mostly long frontend chains and
+          picking which of a page&apos;s features a flow means.
         </li>
         <li>
-          <strong>Renamed copies:</strong> the scores drop, which shows how much of what it finds
-          rests on names.
+          <strong>Renamed copies:</strong> the scores still drop to about a fifth, which shows how
+          much the tracer leans on names to pick the right way. That is the next work.
         </li>
       </ul>
       <p>
